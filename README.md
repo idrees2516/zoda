@@ -5,6 +5,7 @@
 ```
 tensor-code DA core  ·  KZG (EIP-4844)  ·  cells + FK20 (EIP-7594)  ·  lattice PQ commitments
 sampling & custody   ·  sybil resistance  ·  archival reconstruction  ·  light-client bridges
+RS settlement DA     ·  custodian committee + L1 anchor amortization  ·  WOTS+C hash-chain sigs
 ```
 
 [![CI](https://github.com/idrees2516/zoda/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml)
@@ -45,6 +46,14 @@ crates/
 │                  compact checksummed files, atomic disk writes, budget pruning
 ├── zoda-bridges   light-client inclusion proofs, KZG-backed bridge messages
 ├── zoda-ethrex    ethrex-compatible blob-transaction sidecars
+├── zoda-stdpq     standardized PQ security layer (ML-KEM/ML-DSA/SLH-DSA/
+│                  ChaCha20-Poly1305 — RustCrypto, FIPS 203/204/205 + RFC 8439)
+├── zoda-settlement RS erasure-coded settlement DA: AVX-512 16-lane Cauchy RS,
+│                  parallel custodian committee, L1 anchor cadence (root
+│                  amortization, ~124 B/batch), tensor-DAS light-client path,
+│                  the node settlement loop
+├── zoda-wots      WOTS+C hash-chain signatures over keyed BLAKE3 (288 B auth) —
+│                  the hash-based successor candidate to SLH-DSA anchors
 ├── zoda           facade re-exporting the whole stack
 └── zoda-bench     the benchmark suite (`cargo run --release -p zoda-bench`)
 ```
@@ -52,8 +61,9 @@ crates/
 ## Quick start
 
 ```bash
-cargo test --workspace --release    # 159 tests incl. 320 official spec vectors (when fetched)
+cargo test --workspace --release    # 340+ tests incl. 320 official spec vectors (when fetched)
 cargo run --release -p zoda-bench  # full benchmark table
+cargo run --release -p zoda-bench settle-loop  # DA settlement-loop ceiling
 ```
 
 Commit a data grid and verify a sample:

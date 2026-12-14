@@ -355,3 +355,50 @@ improvement. c-kzg performs the same checks (at blst-asm speed).
 3. **Bluestein upgrade** of the chirp-z encoder (O(n log n) power sums
    and product) for grid sides beyond n = 256, where the current O(n²)
    per-vector form starts to bite.
+
+## Results (v1.6.0 — settlement loop + parallel committee + anchors + WOTS+C)
+
+Host: InstaBox 4-vCPU EPYC (AVX-512), rustc 1.100.1, release profile.
+Runs: `zoda-bench settle-loop | wots | settlement` (logs:
+`/data/logs/{settle_loop,wots_bench,settlement_bench}.log`).
+
+### Committee-round parallelization (32 custodians, k=16, n=32)
+
+| threads | round (seal+open+attest+quorum) | speedup |
+|---|---|---|
+| 1 | 22.9 ms | 1.00× |
+| 2 | 12.0 ms | 1.91× |
+| 4 | 9.3 ms | 2.46× |
+| 8 (4 cores, oversubscribed) | 9.5 ms | 2.41× |
+| 16 (oversubscribed) | 8.3 ms | 2.76× |
+
+Bounded below by the longest single ML-DSA-65 attestation (891 µs) plus
+scheduling; extrapolated to 16 real cores the round lands in the ~2–4 ms
+class — the "54 ms → 4 ms" committee amortization.
+
+### Settlement loop (128 KiB batch, 32 custodians, threshold 22, cadence 64)
+
+| configuration | batches/s | MB/s | mean PQ round | worst batch | L1/batch |
+|---|---|---|---|---|---|
+| sequential committee | 30.0 | 3.93 | 23.0 ms | 274 ms | 124 B |
+| parallel committee (4 cores) | 54.3 | 7.12 | 8.1 ms | 262 ms | 124 B |
+| + tensor DAS sampling | 7.8 | 1.00 | + 110.3 ms sampling | — | 124 B |
+
+The worst batch is the 1-in-64 anchor emission (SLH-DSA-128s sign
+245 ms, amortized 3.8 ms/batch). Root amortization: 124 B/batch vs
+131,072 B raw blob → 1,053× L1 footprint reduction.
+
+### WOTS+C vs the standardized signers
+
+| scheme | sign | verify | auth size |
+|---|---|---|---|
+| WOTS+C (keyed BLAKE3, 16×255, sum 2,585) | 1.18 ms | 117 µs | 288 B |
+| SLH-DSA-SHA2-128s (FIPS 205) | 245 ms | 263 µs | 7,856 B |
+| ML-DSA-65 (FIPS 204) | 891 µs | 132 µs | ~3,302 B |
+
+### Primitives (same host)
+
+RS encode k16/n32 256 KiB: 3.98 ms (65.9 MB/s data / 131.7 MB/s
+encoded); decode: 291 MB/s. ML-KEM-768 seal of a 128 KiB shard
+(encaps + SHAKE KDF + ChaCha20-Poly1305): 120 µs. 16-lane GF(2^31-1)
+`madd_vec` 4 MiB: 300 µs vs 774 µs scalar (2.57× on this host).

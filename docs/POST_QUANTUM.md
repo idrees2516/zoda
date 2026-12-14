@@ -123,3 +123,35 @@ and wrong-value rejection, tampered-proof rejection, hiding (same
 message, different randomness → different commitments) and determinism
 (same randomness stream → identical commitments), ring-homomorphism of
 the evaluation at admissible points, and chunking for degree ≥ n.
+
+## WOTS+C over keyed BLAKE3 — the hash-based successor to SLH-DSA (v1.6.0)
+
+`zoda-wots` (new crate) ports the WOTS+C hash-chain signature scheme from
+the commonwarexyz/monorepo PR #6086 technique inventory (branch
+`cl/examples-evm-wots-c-blake3`, a88a3e16; venue reference:
+`perp-options-clob/crates/pq-sig`, wire-identical). Construction:
+16 stateful keyed-BLAKE3 chains × 255 steps, ground so the 16 digest
+bytes sum to 2,585 (verifier walks 16×255 − 2,585 = 1,495 steps, −27% at
+2^-128 security), 272-byte signatures / 288-byte steady-state auth.
+
+Measured on the InstaBox 4-vCPU EPYC (`zoda-bench wots`), against the
+anchor signer it would succeed:
+
+| | sign | verify | auth size |
+|---|---|---|---|
+| WOTS+C (keyed BLAKE3) | **1.18 ms** | **117 µs** | **288 B** |
+| SLH-DSA-SHA2-128s (today) | 245 ms | 263 µs | 7,856 B |
+| ML-DSA-65 (custody hot path) | 891 µs | 132 µs | ~3,302 B |
+
+WOTS+C signs anchors **207× faster** and carries **27× smaller** auth
+than SLH-DSA-128s. Swapping it into the anchor cadence drops the
+amortized L1 footprint from 124 B/batch to ~6 B/batch and removes the
+261-ms worst-case batch entirely. The price is signer state: one
+counter, one signature (the ledger's `height` is exactly the rollover).
+Roadmap: dual-sign anchors during a migration window, then retire
+SLH-DSA for the per-cadence anchors (keep it for cold genesis
+artifacts if desired).
+
+Remaining hash-based roadmap (unchanged): BLAKE3 STARK state
+transition proofs, then the hash-based zkVM (see
+`docs/ZKVM_ROADMAP.md` — magnetar + lambda_vm evaluation).

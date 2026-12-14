@@ -966,6 +966,11 @@ fn main() {
             .collect();
         let committee: Vec<Custodian> = (0..32).map(|_| Custodian::generate()).collect();
 
+        let settle_only: bool = std::env::var("ZB_SETTLE_ONLY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(false);
+
         // committee-round thread ladder: seal → open → attest
         let sharded0 = ShardedBatch::encode(
             &SettlementBatch::new(payloads[0].clone()),
@@ -986,6 +991,45 @@ fn main() {
                     payload_len as f64 / 1e6 / dt.max(1e-9) * 1e6
                 ),
             });
+        }
+
+        if settle_only {
+            // continuous-consumer mode: exactly one parallel-loop run, no
+            // ladders or comparison loops — for concurrent push-to-ceiling
+            // runs alongside a live L2 (ZB_SETTLE_BATCHES per iteration).
+            let cfg = SettlementLoopConfig {
+                rs: RsConfig::new(16, 32),
+                committee: 32,
+                threshold: 22,
+                anchor_cadence: 64,
+                threads: 0,
+                sampling: None,
+            };
+            let (summary, _) = run_settlement_loop(payloads, cfg);
+            results.push(Timed {
+                name: "settle-only parallel loop (128KiB/batch)".to_string(),
+                ns: (1e9 / summary.batches_per_sec.max(1e-9)) as u128,
+                note: format!(
+                    "{:.1} batches/s, {:.2} MB/s, mean PQ round {:.1} ms, {} anchors, {:.0} B L1/batch amortized",
+                    summary.batches_per_sec,
+                    summary.bytes_per_sec / 1e6,
+                    (summary.mean_timings.seal_us + summary.mean_timings.open_us
+                        + summary.mean_timings.attest_us) as f64
+                        / 1000.0,
+                    summary.anchors,
+                    summary.amortized_l1_bytes_per_batch
+                ),
+            });
+            println!();
+            println!("{:=<100}", "=");
+            println!("{:<58} {:>12} {:>10}   {}", "BENCHMARK", "TIME", "UNIT", "NOTES");
+            println!("{:=<100}", "=");
+            for r in &results {
+                r.print();
+            }
+            println!("{:=<100}", "=");
+            println!("host: {} cores", std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1));
+            return;
         }
 
         // full loop, sequential committee (threads=1) for the baseline
