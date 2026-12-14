@@ -971,28 +971,6 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(false);
 
-        // committee-round thread ladder: seal → open → attest
-        let sharded0 = ShardedBatch::encode(
-            &SettlementBatch::new(payloads[0].clone()),
-            RsConfig::new(16, 32),
-        );
-        for &t in &[1usize, 2, 4, 8, 16, 32] {
-            let t0 = Instant::now();
-            let dist = distribute_parallel(&sharded0, &committee, t).unwrap();
-            let opened = open_all_parallel(&sharded0, &committee, &dist, t);
-            let certs = collect_certificates_parallel(&sharded0, &committee, &opened, t);
-            let dt = t0.elapsed().as_secs_f64();
-            assert!(certs.verify_quorum(22).is_ok(), "quorum at t={}", t);
-            results.push(Timed {
-                name: format!("committee round 32 custodians, {} thread(s)", t),
-                ns: (dt * 1e9) as u128,
-                note: format!(
-                    "32× ML-KEM seal + open + 32× ML-DSA attest + quorum [{:.0} B/µs]",
-                    payload_len as f64 / 1e6 / dt.max(1e-9) * 1e6
-                ),
-            });
-        }
-
         if settle_only {
             // continuous-consumer mode: exactly one parallel-loop run, no
             // ladders or comparison loops — for concurrent push-to-ceiling
@@ -1030,6 +1008,28 @@ fn main() {
             println!("{:=<100}", "=");
             println!("host: {} cores", std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1));
             return;
+        }
+
+        // committee-round thread ladder: seal → open → attest
+        let sharded0 = ShardedBatch::encode(
+            &SettlementBatch::new(payloads[0].clone()),
+            RsConfig::new(16, 32),
+        );
+        for &t in &[1usize, 2, 4, 8, 16, 32] {
+            let t0 = Instant::now();
+            let dist = distribute_parallel(&sharded0, &committee, t).unwrap();
+            let opened = open_all_parallel(&sharded0, &committee, &dist, t);
+            let certs = collect_certificates_parallel(&sharded0, &committee, &opened, t);
+            let dt = t0.elapsed().as_secs_f64();
+            assert!(certs.verify_quorum(22).is_ok(), "quorum at t={}", t);
+            results.push(Timed {
+                name: format!("committee round 32 custodians, {} thread(s)", t),
+                ns: (dt * 1e9) as u128,
+                note: format!(
+                    "32× ML-KEM seal + open + 32× ML-DSA attest + quorum [{:.0} B/µs]",
+                    payload_len as f64 / 1e6 / dt.max(1e-9) * 1e6
+                ),
+            });
         }
 
         // full loop, sequential committee (threads=1) for the baseline
