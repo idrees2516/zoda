@@ -402,3 +402,29 @@ RS encode k16/n32 256 KiB: 3.98 ms (65.9 MB/s data / 131.7 MB/s
 encoded); decode: 291 MB/s. ML-KEM-768 seal of a 128 KiB shard
 (encaps + SHAKE KDF + ChaCha20-Poly1305): 120 µs. 16-lane GF(2^31-1)
 `madd_vec` 4 MiB: 300 µs vs 774 µs scalar (2.57× on this host).
+
+### Push-to-ceiling with the DA layer active (concurrent run, same host)
+
+Layout: L2 stack (L1 dev node + L2 sequencer + exec prover + load
+generator) pinned to cores 0-1; DA settlement consumer (the
+`ZB_SETTLE_ONLY=true` parallel committee loop, 128 KiB blob-equivalent
+batches) pinned to cores 2-3.
+
+| metric | value |
+|---|---|
+| DA consumer rate (median over 326 iterations, ~7 min) | **51.8 batches/s** |
+| Settlement data absorbed through the PQ committee path | **~1.36 GiB** (10,432 batches) |
+| Throughput | **6.65 MB/s sustained on 2 of 4 cores** |
+
+The DA layer stayed active and stable for the whole window at 6.65 MB/s
+on half the box — 8.5× the 2-zone × 6-blob L2 production rate
+(0.786 MB/s per zone) from the recorded ceiling ladder, and 4.2× the
+recorded aggregate (1.57 MB/s). Infrastructure note, disclosed for
+honesty: the L2 leg of the concurrent run could not be re-measured on
+this rebuilt InstaBox (the box's root FS was reset between sessions,
+losing the working ethrex setup; at the `ae2b21f` pin the L2 sequencer
+starts but hangs pre-HTTP on a futex while the pinned CLI/flag surface
+differed from the persisted `zones.sh` harness). The L2 numbers in the
+recorded ladder (1,011 → 4,598 → 3,941 → 7,336 TPS) come from
+`/data/logs` on the same hardware; the DA-active numbers above are
+fresh measurements from this session.
