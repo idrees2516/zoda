@@ -8,7 +8,7 @@ at high frequency saturates it: posting full settlement batches as blobs is
 the throughput ceiling. This crate breaks the ceiling by demoting L1 to a
 *root cache* and putting payload data on an erasure-coded committee.
 
-## Architecture (v1.6.0 — the full node settlement loop)
+## Architecture (v1.7.0 — BLAKE3 commitments, WOTS+C anchors, networked custodians)
 
 ```
 node settlement window (every N L2 blocks)
@@ -16,19 +16,30 @@ node settlement window (every N L2 blocks)
         ▼
 SettlementLoop::settle_payload                    [zoda-settlement::node]
         │
-        ├─ 1. RS encode (AVX-512 16-lane GF(2^31-1))            ~2 ms @128 KiB
+        ├─ 1. RS encode (AVX-512 16-lane GF(2^31-1))
+        │      + BLAKE3 shard commitments: batch_id and all n shard
+        │      digests via hash_x16 — 16 equal-length digest inputs per
+        │      vertical AVX-512 pass (the old sha256-bound encode path)
         │
-        ├─ 2. parallel committee round                 [::parallel]
+        ├─ 2. committee round                      [::parallel | ::net]
         │      32× ML-KEM-768 seal ∥ 32× open ∥ 32× ML-DSA-65 attest
-        │      std::thread::scope, one custodian per core
-        │      1 thread: 22.9 ms → 4 threads: 9.3 ms (measured, EPYC)
-        │      16 cores (extrapolated): ~2–4 ms class
+        │      in-process: std::thread::scope, one custodian per core
+        │      networked: one TCP custodian service per node
+        │      (CustodianService + NetCommittee, std-only framed protocol;
+        │      measured on localhost: 10.76 ms vs 10.36 ms in-process
+        │      for 16 custodians / 128 KiB — ~4% wire overhead)
         │
         ├─ 3. quorum: ≥ threshold distinct custody attestations
         │
         ├─ 4. AnchorLedger::push                        [::anchor]
-        │      one SLH-DSA-128s L1 anchor per 64 batches (root amortization)
-        │      ~124 B/batch amortized vs 131,072 B raw blob (1,053×)
+        │      one long-term-signed L1 anchor per 64 batches:
+        │      WOTS+C (default): 288 B auth + 32 B key commitment
+        │        → ~6.2 B/batch amortized (21,161× vs raw blob)
+        │      SLH-DSA-128s (AnchorScheme::SlhDsa): 7,856 B signature
+        │        → ~124 B/batch amortized (1,053× vs raw blob)
+        │      anchor counter = anchor height (one signature per counter,
+        │      enforced by the ledger; verify_chain checks key-state
+        │      continuity K_0 → K_1 → … from the committed next-key hashes)
         │
         └─ 5. (optional) tensor-code DAS sampling       [::sampling]
                light clients verify availability by sampling the ZODA
@@ -56,8 +67,16 @@ checked against the shard Merkle root), RS decode, byte-exact payload.
    deterministic shard-order results).
 5. **Standardized PQ only**: custody identities are ML-DSA-65 (FIPS 204),
    shard transport is ML-KEM-768 (FIPS 203) + ChaCha20-Poly1305
-   (RFC 8439) via SHAKE256 KDF (FIPS 202), long-term anchors are
-   SLH-DSA-128s (FIPS 205) — all from the audited RustCrypto crates
+   (RFC 8439) via SHAKE256 KDF (FIPS 202), long-term anchors are WOTS+C
+   over the in-crate BLAKE3 (default) or SLH-DSA-128s (FIPS 205) — the
+   RustCrypto crates are the audited source, and the in-crate BLAKE3 is
+   cross-validated byte-for-byte against the reference `blake3` crate
+   (5 differential test oracles in `zoda-wots`)
+6. **Hash profile (v1.7)**: batch ids and shard digests are BLAKE3
+   (16-lane vertical engine, official test vectors); Merkle tree node
+   hashing and the anchor chain hash remain SHA-256 (`zoda-math`), so the
+   erasure layer keeps its 320-vector-validated SHA-256 Merkle internals
+   while the data-bound hot path rides the x16 engine
    (`ml-dsa`, `ml-kem`, `slh-dsa`, `chacha20poly1305`, `sha3`). The lattice
    commitment in `zoda-pq` remains a *commitment scheme*, never used for
    channel security.
@@ -158,6 +177,13 @@ verify 132 µs; ML-KEM-768+ChaCha20-Poly1305 seal of a 128 KiB shard
   so signatures are unambiguous.
 - Anchors are domain-separated (`"l1-anchor/v1"`) and chain
   `sha256(prev_chain ‖ window_root ‖ height ‖ count)`; verification
-  recomputes the chain hash and checks the SLH-DSA signature.
+  recomputes the chain hash and checks the long-term signature —
+  WOTS+C (BLAKE3 over `domain ‖ payload` as the 32-byte message, counter
+  = anchor height) or SLH-DSA-128s. WOTS+C is stateful: one anchor per
+  counter, the ledger never reuses one, and `verify_chain` additionally
+  enforces key-state continuity (anchor i+1's `K_c` must equal anchor
+  i's committed `K_{c+1}`).
 - The erasure code is arithmetic only; its Merkle/SHA-256 layer is the
-  same `zoda-math` code validated by the 320 EIP-4844/7594 spec vectors.
+  same `zoda-math` code validated by the 320 EIP-4844/7594 spec vectors,
+  and the BLAKE3 layer is validated by the official BLAKE3 vectors plus
+  the `blake3`-crate differential oracles.

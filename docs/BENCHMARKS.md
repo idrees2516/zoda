@@ -428,3 +428,23 @@ differed from the persisted `zones.sh` harness). The L2 numbers in the
 recorded ladder (1,011 → 4,598 → 3,941 → 7,336 TPS) come from
 `/data/logs` on the same hardware; the DA-active numbers above are
 fresh measurements from this session.
+
+## v1.7.0 — BLAKE3 x16 engine, WOTS+C anchor swap, networked custodians
+
+2-core sandbox VM, AVX-512F (the 16-lane vertical engine dispatched):
+
+| operation | v1.6 (sha256 / blake3-crate) | v1.7 (in-crate x16) | note |
+|---|---|---|---|
+| shard-digest batch, 16 × 8.8 KiB | 16 × 34.7 µs sha256 | **170 µs (828 MB/s effective)** | one vertical `hash_x16` pass |
+| WOTS+C step kernel | 16 × keyed_hash | **127 steps × 16 lanes = 15.5 µs** | 130.7 M keyed compressions/s |
+| WOTS+C K_c derive (16×255 steps) | — | **34.5 µs** | one register-resident pass |
+| WOTS+C sign | 1.18 ms (box, blake3 crate) | **578 µs** | grind (hash_x16 rounds) + min-step walk |
+| WOTS+C verify | 117 µs (box) | **28.4 µs** | 1,495 steps, min-step lanes |
+| SLH-DSA-128s sign (contrast) | 245 ms (box) | 161.6 ms (this VM) | unchanged |
+| anchor amortized L1 @ cadence 64 | 124 B/batch | **6.2 B/batch (WOTS+C)** | 396 B anchor wire |
+| committee round, 16 custodians × 128 KiB | 10.36 ms in-process | **10.76 ms networked (TCP)** | ~4% wire overhead on localhost |
+
+`zoda-bench blake3` / `wots` / `net` reproduce every row above. The
+InstaBox (4-vCPU EPYC) figures for the x16 engine were not collected this
+session (box token carried from prior session; numbers above are the
+sandbox's — the engine dispatches the same kernels).

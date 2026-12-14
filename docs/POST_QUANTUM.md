@@ -155,3 +155,38 @@ artifacts if desired).
 Remaining hash-based roadmap (unchanged): BLAKE3 STARK state
 transition proofs, then the hash-based zkVM (see
 `docs/ZKVM_ROADMAP.md` — magnetar + lambda_vm evaluation).
+
+## v1.7.0 — WOTS+C anchor swap (the successor is live)
+
+The WOTS+C evaluation of v1.6 became the default anchor scheme:
+
+- `AnchorScheme::WotsC` (default) / `AnchorScheme::SlhDsa` — every
+  `AnchorLedger` can run either; the venue `DaDriver` and the zoda
+  `SettlementLoop` default to WOTS+C, SLH-DSA-128s remains one flag away.
+- The WOTS+C hash layer moved in-crate: `zoda-wots` now runs on
+  `zoda-math::blake3` (no external crate on the signing path), whose
+  16-lane AVX-512 vertical engine drives all hot paths — key-state
+  derivation (16 chains × 255 steps in ONE register-resident pass),
+  signing/verifying chain walks (min-step lane scheduling, near-100%
+  lane utilization), and salt grinding (16 candidate digests per
+  `hash_x16` round).
+- Differential validation: five `zoda-wots` test oracles prove
+  byte-for-byte equality against the reference `blake3` crate (hash,
+  keyed hash, x16 batches, WOTS lane stepping, full K_c derivation).
+
+Fresh 2-core sandbox numbers (`zoda-bench wots`, in-crate engine):
+
+| | sign | verify | auth size | amortized L1 @ cadence 64 |
+|---|---|---|---|---|
+| WOTS+C (zoda-math x16 engine) | **578 µs** | **28.4 µs** | **288 B** | **6.2 B/batch** |
+| SLH-DSA-SHA2-128s | 161.6 ms | 164 µs | 7,856 B | 124 B/batch |
+
+That is a **279× faster sign, 5.8× faster verify, 27× smaller anchor**,
+and the anchor wire is now 396 B (76 B header + 32 B key commitment +
+288 B auth) instead of 7,964 B.
+
+State discipline (the WOTS caveat, enforced by construction): one anchor
+per counter, counter = anchor height, and `verify_chain` requires each
+anchor's declared key state to match the next-key hash committed by its
+predecessor — a reused or forged counter is detectable from the anchor
+chain itself.

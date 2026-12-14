@@ -6,6 +6,7 @@
 //! SHA-256 / Keccak-256, Merkle trees, a deterministic CSPRNG and the
 //! probability calculators used by sampling.
 
+pub mod blake3;
 pub mod fr;
 pub mod fq;
 pub mod goldilocks;

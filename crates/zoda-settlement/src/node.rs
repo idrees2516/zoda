@@ -3,10 +3,12 @@
 //!
 //! This is the driver an ethrex/perp-options-clob node runs alongside
 //! block production: every settlement window it consumes one batch
-//! payload, RS-encodes it, fans the **parallel committee round** out
-//! (seal → open → attest, one custodian per core), checks the quorum,
-//! and records the batch in the [`AnchorLedger`] — which posts one
-//! SLH-DSA-signed L1 anchor per `cadence` batches (root amortization).
+//! payload, RS-encodes it (BLAKE3 commitments), fans the **parallel
+//! committee round** out (seal → open → attest, one custodian per core),
+//! checks the quorum, and records the batch in the [`AnchorLedger`] —
+//! which posts one long-term-signed L1 anchor per `cadence` batches
+//! (root amortization; WOTS+C 288 B auth by default, SLH-DSA-128s
+//! available).
 //!
 //! ```text
 //! payload ─► encode ─► distribute ∥ ─► custodians open+attest ∥ ─► quorum ─► anchor ledger
@@ -20,7 +22,7 @@
 //! light-client tensor-code DAS session ([`crate::sampling`]) — so a
 //! verifier may choose sampling over committee trust where desired.
 
-use crate::anchor::{AnchorLedger, DEFAULT_ANCHOR_CADENCE, L1Anchor};
+use crate::anchor::{AnchorLedger, AnchorScheme, DEFAULT_ANCHOR_CADENCE, L1Anchor};
 use crate::parallel::{
     collect_certificates_parallel, distribute_parallel, open_all_parallel,
 };
@@ -32,6 +34,7 @@ use crate::sampling::{tensor_encode_chunks, TensorGrid};
 use std::time::{Duration, Instant};
 use zoda_das::session::{DasSessionReport, SessionConfig, Verdict};
 use zoda_math::ZodaRng;
+use zoda_wots::Account;
 
 /// Configuration of the settlement loop.
 #[derive(Clone, Debug)]
@@ -45,6 +48,9 @@ pub struct SettlementLoopConfig {
     pub threshold: usize,
     /// Batches amortized under one L1 anchor.
     pub anchor_cadence: usize,
+    /// Long-term anchor signature scheme (WOTS+C by default — the swap-in
+    /// successor to SLH-DSA-128s; see [`crate::anchor`]).
+    pub anchor_scheme: AnchorScheme,
     /// Worker threads for the committee round (0 = one per core).
     pub threads: usize,
     /// Tensor-code DAS sampling shape for light-client verification
@@ -59,10 +65,25 @@ impl Default for SettlementLoopConfig {
             committee: 32,
             threshold: 22, // > 2/3 of 32 — Byzantine-safe quorum
             anchor_cadence: DEFAULT_ANCHOR_CADENCE,
+            anchor_scheme: AnchorScheme::WotsC,
             threads: 0,
             sampling: None,
         }
     }
+}
+
+/// A 32-byte anchor-account seed from OS entropy (evaluation shape —
+/// production provisions the WOTS+C anchor account from an HSM and
+/// passes it via [`AnchorLedger::with_wots`]).
+fn os_anchor_seed() -> [u8; 32] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = [0u8; 32];
+    for chunk in out.chunks_exact_mut(8) {
+        let seed = RandomState::new().build_hasher().finish();
+        chunk.copy_from_slice(&seed.to_le_bytes());
+    }
+    out
 }
 
 /// Light-client sampling parameters for the loop.
@@ -171,7 +192,12 @@ impl SettlementLoop {
     pub fn new(config: SettlementLoopConfig) -> SettlementLoop {
         let committee = config.committee.max(config.rs.n);
         let custodians: Vec<Custodian> = (0..committee).map(|_| Custodian::generate()).collect();
-        let ledger = AnchorLedger::new(config.anchor_cadence.max(1));
+        let ledger = match config.anchor_scheme {
+            AnchorScheme::SlhDsa => AnchorLedger::new(config.anchor_cadence.max(1)),
+            AnchorScheme::WotsC => {
+                AnchorLedger::with_wots(config.anchor_cadence.max(1), Account::from_master_seed(os_anchor_seed()))
+            }
+        };
         SettlementLoop {
             config,
             custodians,
@@ -386,6 +412,7 @@ mod tests {
             committee: 8,
             threshold: 6,
             anchor_cadence: 4,
+            anchor_scheme: AnchorScheme::WotsC,
             threads: 2,
             sampling: None,
         }

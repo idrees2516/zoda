@@ -3,7 +3,12 @@ name = "zoda-wots"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WOTS+C stateful hash-chain signatures over vectorized keyed BLAKE3 (the commonwarexyz/monorepo PR #6086 technique inventory) — the hash-based successor candidate to SLH-DSA for settlement anchors on the zoda DA stack"
+description = "WOTS+C stateful hash-chain signatures over the in-crate zoda-math BLAKE3 with the 16-lane AVX-512 engine (the commonwarexyz/monorepo PR #6086 technique inventory) — the hash-based successor to SLH-DSA for settlement anchors on the zoda DA stack"
 
 [dependencies]
+zoda-math = { path = "../zoda-math" }
+
+[dev-dependencies]
+# Cross-validation oracle only: every digest must match the audited
+# reference implementation byte-for-byte (see `cross_validation` tests).
 blake3 = "1"

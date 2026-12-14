@@ -709,6 +709,7 @@ dependencies = [
  "zoda-das",
  "zoda-math",
  "zoda-stdpq",
+ "zoda-wots",
 ]
 
 [[package]]
@@ -737,4 +738,5 @@ name = "zoda-wots"
 version = "1.2.0"
 dependencies = [
  "blake3",
+ "zoda-math",
 ]

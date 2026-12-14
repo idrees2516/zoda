@@ -980,6 +980,7 @@ fn main() {
                 committee: 32,
                 threshold: 22,
                 anchor_cadence: 64,
+                anchor_scheme: zoda_settlement::AnchorScheme::WotsC,
                 threads: 0,
                 sampling: None,
             };
@@ -1038,6 +1039,7 @@ fn main() {
             committee: 32,
             threshold: 22,
             anchor_cadence: 64,
+            anchor_scheme: zoda_settlement::AnchorScheme::WotsC,
             threads: 1,
             sampling: None,
         };
@@ -1084,6 +1086,7 @@ fn main() {
 
         // loop with light-client tensor DAS sampling active
         let cfg_das = SettlementLoopConfig {
+            anchor_scheme: zoda_settlement::AnchorScheme::WotsC,
             sampling: Some(TensorSamplingConfig {
                 m: 32,
                 k: 32,
@@ -1119,6 +1122,7 @@ fn main() {
             committee: 32,
             threshold: 22,
             anchor_cadence: 64,
+            anchor_scheme: zoda_settlement::AnchorScheme::WotsC,
             threads: 0,
             sampling: None,
         });
@@ -1135,6 +1139,128 @@ fn main() {
                 131_072.0 / amort.max(1.0)
             ),
         });
+    }
+
+    // ---------------- BLAKE3 16-lane vertical engine ----------------
+    if filter.is_empty() || filter == "blake3" {
+        use zoda_math::blake3 as b3;
+        println!("-- blake3 x16 engine -- kernel: {}", b3::kernel_name());
+
+        // single-message hashing across the shapes the settlement path uses
+        for len in [64usize, 8_768, 131_072] {
+            let msg: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let gb = len as f64;
+            results.push(bench(
+                &format!("BLAKE3 hash {} B", len),
+                "zoda-math scalar/vertical",
+                match len { 64 => 20_000, 8_768 => 2_000, _ => 300 },
+                move || b3::hash(&msg),
+            ));
+            let dt = results.last().unwrap().ns as f64;
+            results.last_mut().unwrap().note = format!(
+                "{} [{}] {:.2} GB/s",
+                fmt_bytes(gb / dt * 1e9),
+                len,
+                gb / dt * 1e9
+            );
+        }
+
+        // the 16-lane batch: shard-digest shape (36 B header + 8 KiB body × 16)
+        let mut msgs: Vec<Vec<u8>> = (0..16)
+            .map(|i| {
+                let mut m = Vec::with_capacity(36 + 8_768);
+                m.extend_from_slice(&[i as u8; 32]);
+                m.extend_from_slice(&0u32.to_le_bytes());
+                m.extend_from_slice(&[0x42u8; 8_768]);
+                m
+            })
+            .collect();
+        let refs: [&[u8]; 16] = std::array::from_fn(|i| msgs[i].as_slice());
+        results.push(bench(
+            "BLAKE3 hash_x16 (16 × 8.8 KiB, one vertical pass)",
+            "settle encode hot path",
+            50,
+            || b3::hash_x16(refs),
+        ));
+        let dt = results.last().unwrap().ns as f64;
+        results.last_mut().unwrap().note =
+            format!("{} total, {:.2} GB/s effective", fmt_bytes(16.0 * 8_800.0 / dt * 1e9), 16.0 * 8_800.0 / dt * 1e9);
+
+        // WOTS chain stepping: 16 lanes × 127 steps register-resident
+        let mut lanes = b3::WotsLanesX16::default();
+        let prefix = [1u32, 2, 3, 4, 5, 6];
+        b3::derive_chain_keys_x16(&prefix, &mut lanes.key);
+        for lane in 0..16 {
+            for w in 0..4 {
+                lanes.val[w][lane] = (lane as u32) * 100 + w as u32;
+            }
+            lanes.pos[lane] = lane as u32;
+        }
+        results.push(bench(
+            "BLAKE3 step_wots_x16 (127 steps × 16 lanes)",
+            "register-resident keyed chains",
+            40,
+            || {
+                let mut l = lanes.clone();
+                b3::step_wots_x16(&mut l, 127);
+                l.pos[15]
+            },
+        ));
+        let dt = results.last().unwrap().ns as f64;
+        results.last_mut().unwrap().note = format!(
+            "{:.2} M keyed compressions/s (16 lanes in lockstep)",
+            16.0 * 127.0 / dt * 1e3
+        );
+
+        // sha256 contrast over the same 8.8 KiB body
+        let body: Vec<u8> = (0..8_768).map(|i| (i % 251) as u8).collect();
+        results.push(bench(
+            "SHA-256 8.8 KiB (the pre-BLAKE3 encode path)",
+            "zoda-math sha256",
+            600,
+            || zoda_math::sha256::sha256(&body),
+        ));
+    }
+
+    // ---------------- networked custodian committee ----------------
+    if filter.is_empty() || filter == "net" {
+        use zoda_settlement::net::{CustodianService, NetCommittee};
+        use zoda_settlement::parallel::{
+            collect_certificates_parallel, distribute_parallel, open_all_parallel,
+        };
+        use zoda_settlement::{Custodian, SettlementBatch, ShardedBatch};
+        use zoda_settlement::rs::RsConfig;
+
+        println!("-- networked custodians (localhost TCP) --");
+        let n = 16;
+        let services: Vec<CustodianService> = (0..n)
+            .map(|_| CustodianService::spawn(Custodian::generate(), "127.0.0.1:0").expect("bind"))
+            .collect();
+        let addrs: Vec<std::net::SocketAddr> = services.iter().map(|s| s.local_addr()).collect();
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let sharded = ShardedBatch::encode(&SettlementBatch::new(payload), RsConfig::new(16, 32));
+
+        // in-process parallel round (same committee size) for contrast
+        let custodians: Vec<Custodian> = (0..n).map(|_| Custodian::generate()).collect();
+        let dist = distribute_parallel(&sharded, &custodians, 0).unwrap();
+        let opened = open_all_parallel(&sharded, &custodians, &dist, 0);
+        results.push(bench(
+            "committee round in-process (16 custodians, 128 KiB)",
+            "threads + shared memory",
+            3,
+            || {
+                collect_certificates_parallel(&sharded, &custodians, &opened, 0).len()
+            },
+        ));
+
+        let mut committee = NetCommittee::connect(&addrs).expect("connect");
+        let round = |c: &mut NetCommittee| c.round(&sharded, 0).map(|s| s.len()).unwrap_or(0);
+        results.push(bench(
+            "committee round networked (16 custodians, 128 KiB)",
+            "TCP fan-out, 1 conn/custodian",
+            3,
+            move || round(&mut committee),
+        ));
     }
 
     // ---------------- WOTS+C hash-chain signatures (SLH-DSA successor evaluation) ----------------

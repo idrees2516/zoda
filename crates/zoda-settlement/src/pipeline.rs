@@ -18,11 +18,11 @@
 //! The byte ⇄ field-element mapping is a 31/32 bit-packing (each field
 //! element holds 31 bits of payload, values stay `< P`).
 
+#[cfg(test)]
 use crate::field;
 use crate::rs::{decode as rs_decode, encode as rs_encode, RsConfig};
-use std::collections::BTreeMap;
+use zoda_math::blake3::{hash as blake3_hash, hash_x16};
 use zoda_math::merkle::{verify_leaf, MerkleProof, MerkleTree};
-use zoda_math::sha256::sha256;
 use zoda_stdpq::cert::{
     AvailabilityCertificate, CertificateSet, CustodyAttestation, QuorumResult,
 };
@@ -44,12 +44,13 @@ impl SettlementBatch {
         SettlementBatch { payload }
     }
 
-    /// Stable batch identifier: SHA-256 over the domain-prefixed payload.
+    /// Stable batch identifier: BLAKE3 over the domain-prefixed payload
+    /// (the 16-lane engine when the payload spans multiple chunks).
     pub fn batch_id(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(BATCH_DOMAIN.len() + self.payload.len());
         buf.extend_from_slice(BATCH_DOMAIN);
         buf.extend_from_slice(&self.payload);
-        sha256(&buf)
+        blake3_hash(&buf)
     }
 }
 
@@ -128,13 +129,44 @@ pub fn unpack_field_to_bytes(elems: &[u32], len: usize) -> Vec<u8> {
 }
 
 /// Shard digest for custody/Merkle purposes (includes the shard index so
-/// position swaps are caught).
+/// position swaps are caught). BLAKE3 over `(batch_id ‖ index_le ‖ body)`.
 pub fn shard_digest(batch_id: &[u8; 32], index: u32, body: &[u8]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(36 + body.len());
     buf.extend_from_slice(batch_id);
     buf.extend_from_slice(&index.to_le_bytes());
     buf.extend_from_slice(body);
-    sha256(&buf)
+    blake3_hash(&buf)
+}
+
+/// All `n` shard digests in `ceil(n/16)` vertical passes (the equal-length
+/// `hash_x16` batch of the zoda-math BLAKE3 engine — the encode hot path
+/// that used to be sha256-bound).
+fn shard_digests_x16(batch_id: &[u8; 32], shard_bytes: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    let n = shard_bytes.len();
+    let mut digests = vec![[0u8; 32]; n];
+    let mut start = 0usize;
+    while start < n {
+        let end = (start + 16).min(n);
+        // identical-length digest inputs: 36-byte header + equal shard bodies
+        let bufs: Vec<Vec<u8>> = (start..end)
+            .map(|i| {
+                let mut b = Vec::with_capacity(36 + shard_bytes[i].len());
+                b.extend_from_slice(batch_id);
+                b.extend_from_slice(&(i as u32).to_le_bytes());
+                b.extend_from_slice(&shard_bytes[i]);
+                b
+            })
+            .collect();
+        // pad short groups by repeating lane 0 (discarded outputs)
+        let refs: [&[u8]; 16] =
+            std::array::from_fn(|lane| bufs[lane.min(end - start - 1)].as_slice());
+        let outs = hash_x16(refs);
+        for (k, i) in (start..end).enumerate() {
+            digests[i] = outs[k];
+        }
+        start = end;
+    }
+    digests
 }
 
 impl ShardedBatch {
@@ -170,8 +202,9 @@ impl ShardedBatch {
             })
             .collect();
 
-        let digests: Vec<Vec<u8>> = (0..shard_bytes.len())
-            .map(|i| shard_digest(&batch_id, i as u32, &shard_bytes[i]).to_vec())
+        let digests: Vec<Vec<u8>> = shard_digests_x16(&batch_id, &shard_bytes)
+            .into_iter()
+            .map(|d| d.to_vec())
             .collect();
         let tree = MerkleTree::build(&digests);
         let root = tree.root().expect("n >= 1 shard");
@@ -269,6 +302,18 @@ impl Custodian {
     /// Open a sealed shard addressed to this custodian.
     pub fn open_sealed(&self, sealed: &SealedMessage, aad: &[u8]) -> Result<Vec<u8>, zoda_stdpq::StdPqError> {
         seal::open(&self.keys.seed, sealed, aad)
+    }
+}
+
+impl Clone for Custodian {
+    /// Rebuild from the private seed material — used by the networked
+    /// custodian service to hand per-connection copies of identity + KEM
+    /// seed to worker threads.
+    fn clone(&self) -> Self {
+        Custodian {
+            identity: NodeIdentity::from_seed(&self.identity.seed()),
+            keys: CustodianKeys::from_seed(&self.keys.seed),
+        }
     }
 }
 

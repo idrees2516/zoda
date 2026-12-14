@@ -30,7 +30,8 @@ This repository turns the research prototype into a production system:
 
 ```
 crates/
-├── zoda-math      fields (Fr/Goldilocks/Fq), NTT, poly trees, SHA-256/Keccak, Merkle, RNG, stats
+├── zoda-math      fields (Fr/Goldilocks/Fq), NTT, poly trees, SHA-256/Keccak/BLAKE3
+│                  (16-lane AVX-512 vertical engine + WOTS+C x16 kernels), Merkle, RNG, stats
 ├── zoda-bls       BLS12-381: Fp2/Fp6/Fp12 tower, G1/G2, optimal ate pairing, RFC 9380
 │                  hash-to-curve, BLS signatures — zero dependencies
 ├── zoda-kzg       EIP-4844 evaluation-form KZG, trusted setup (mainnet format), Pippenger MSM
@@ -49,11 +50,14 @@ crates/
 ├── zoda-stdpq     standardized PQ security layer (ML-KEM/ML-DSA/SLH-DSA/
 │                  ChaCha20-Poly1305 — RustCrypto, FIPS 203/204/205 + RFC 8439)
 ├── zoda-settlement RS erasure-coded settlement DA: AVX-512 16-lane Cauchy RS,
-│                  parallel custodian committee, L1 anchor cadence (root
-│                  amortization, ~124 B/batch), tensor-DAS light-client path,
-│                  the node settlement loop
-├── zoda-wots      WOTS+C hash-chain signatures over keyed BLAKE3 (288 B auth) —
-│                  the hash-based successor candidate to SLH-DSA anchors
+│                  BLAKE3 shard commitments (hash_x16 batches), parallel
+│                  committee + networked custodian services (TCP), L1 anchor
+│                  cadence with WOTS+C / SLH-DSA dual-scheme anchors (~6.2 B/batch
+│                  at WOTS+C, cadence 64), tensor-DAS light-client path, the
+│                  node settlement loop
+├── zoda-wots      WOTS+C hash-chain signatures over the in-crate zoda-math
+│                  BLAKE3 16-lane engine (288 B auth) — the swapped-in
+│                  successor to SLH-DSA anchors
 ├── zoda           facade re-exporting the whole stack
 └── zoda-bench     the benchmark suite (`cargo run --release -p zoda-bench`)
 ```
@@ -61,7 +65,7 @@ crates/
 ## Quick start
 
 ```bash
-cargo test --workspace --release    # 340+ tests incl. 320 official spec vectors (when fetched)
+cargo test --workspace --release    # 360+ tests incl. 320 official spec vectors (when fetched)
 cargo run --release -p zoda-bench  # full benchmark table
 cargo run --release -p zoda-bench settle-loop  # DA settlement-loop ceiling
 ```

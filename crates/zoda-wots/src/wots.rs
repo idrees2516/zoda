@@ -3,6 +3,25 @@
 //! Ported from the `perp-options-clob/pq-sig` reference (itself from
 //! commonwarexyz/monorepo PR #6086) with zoda domain strings. All
 //! buffers are fixed-size; everything is deterministic.
+//!
+//! The hash layer is [`zoda_math::blake3`] — the in-crate BLAKE3 with
+//! the 16-lane AVX-512 vertical engine. The hot paths (key derivation,
+//! the 16 chain walks of a signature, verifier walks, salt grinding)
+//! run through the x16 kernels:
+//!
+//! - `key_hash` (K_c): all 16 chains stepped 255 positions in ONE
+//!   register-resident `step_wots_x16` pass;
+//! - `sign`/`verify_one`: min-step lane scheduling — step all active
+//!   chains by the smallest remaining distance, retire finished lanes,
+//!   finish at most one leftover lane on the scalar path;
+//! - salt grinding: 16 candidate digests per round via `hash_x16`.
+//!
+//! The `blake3` crate remains as a **dev-dependency only**, used by the
+//! cross-validation tests to prove byte-for-byte equality of digests.
+
+use zoda_math::blake3::{
+    derive_chain_keys_x16, hash, hash_x16, step_chain_single, step_wots_x16, WotsLanesX16,
+};
 
 /// Number of Winternitz hash chains per signature.
 pub const CHAINS: usize = 16;
@@ -42,78 +61,104 @@ fn digit_sum(bytes: &[u8; DIGEST_LEN]) -> u32 {
     sum
 }
 
-/// The 64-byte zero-prefix compression block for one chain step:
-/// `[0u8; 44] || val[16] || pos_le_u32`.
+/// Truncated 16-byte digest of a one-shot hash.
 #[inline]
-fn step_block(val: &[u8; DIGEST_LEN], pos: u32) -> [u8; 64] {
-    let mut block = [0_u8; 64];
-    block[44..60].copy_from_slice(val);
-    block[60..64].copy_from_slice(&pos.to_le_bytes());
-    block
+fn hash16(msg: &[u8]) -> [u8; DIGEST_LEN] {
+    let d = hash(msg);
+    let mut out = [0u8; DIGEST_LEN];
+    out.copy_from_slice(&d[..DIGEST_LEN]);
+    out
 }
 
-/// Per-chain 32-byte key: `BLAKE3(label || counter_le || chain_index)`.
-///
-/// Keys are derived fresh for every (label, counter) pair, so chain
-/// values from different counters never mix domains.
-fn chain_key(label: &[u8; DIGEST_LEN], counter: u64, chain: u8) -> [u8; 32] {
-    let mut buf = [0_u8; 25];
-    buf[..16].copy_from_slice(label);
-    buf[16..24].copy_from_slice(&counter.to_le_bytes());
-    buf[24] = chain;
-    *blake3::hash(&buf).as_bytes()
+/// Per-(label, counter) prefix words for the 16-lane key derivation.
+fn prefix_words(label: &[u8; DIGEST_LEN], counter: u64) -> [u32; 6] {
+    [
+        u32::from_le_bytes(label[0..4].try_into().unwrap_or([0; 4])),
+        u32::from_le_bytes(label[4..8].try_into().unwrap_or([0; 4])),
+        u32::from_le_bytes(label[8..12].try_into().unwrap_or([0; 4])),
+        u32::from_le_bytes(label[12..16].try_into().unwrap_or([0; 4])),
+        counter as u32,
+        (counter >> 32) as u32,
+    ]
 }
 
-/// Secret chain start for chain `i` at `counter`:
-/// `BLAKE3(master_seed || counter_le || chain_index)[..16]`.
-fn chain_start(master_seed: &[u8; 32], counter: u64, chain: u8) -> [u8; DIGEST_LEN] {
-    let mut buf = [0_u8; 41];
-    buf[..32].copy_from_slice(master_seed);
-    buf[32..40].copy_from_slice(&counter.to_le_bytes());
-    buf[40] = chain;
-    blake3::hash(&buf).as_bytes()[..DIGEST_LEN]
-        .try_into()
-        .unwrap_or([0; DIGEST_LEN])
+/// Secret chain starts for all 16 chains at `counter`:
+/// `BLAKE3(master_seed ‖ counter_le ‖ i)[..16]`.
+fn secret_starts(master_seed: &[u8; 32], counter: u64) -> [[u8; DIGEST_LEN]; CHAINS] {
+    let mut starts = [[0u8; DIGEST_LEN]; CHAINS];
+    for (i, start) in starts.iter_mut().enumerate() {
+        let mut buf = [0_u8; 41];
+        buf[..32].copy_from_slice(master_seed);
+        buf[32..40].copy_from_slice(&counter.to_le_bytes());
+        buf[40] = i as u8;
+        *start = hash16(&buf);
+    }
+    starts
 }
 
-/// Walk `steps` chain steps from `val` at position `pos`.
-///
-/// Each step is one keyed BLAKE3 compression of the zero-prefix 64-byte
-/// block — the operation the blake3 crate vectorizes 16-wide on
-/// AVX-512.
+/// Load lane `lane` of a [`WotsLanesX16`] with `(val, pos)`.
+fn set_lane(lanes: &mut WotsLanesX16, lane: usize, pos: u32, val: &[u8; DIGEST_LEN]) {
+    for w in 0..4 {
+        lanes.val[w][lane] = u32::from_le_bytes(val[w * 4..w * 4 + 4].try_into().unwrap_or([0; 4]));
+    }
+    lanes.pos[lane] = pos;
+}
+
+/// Extract lane `lane`'s current chain value.
+fn extract_lane(lanes: &WotsLanesX16, lane: usize) -> [u8; DIGEST_LEN] {
+    let mut out = [0u8; DIGEST_LEN];
+    for w in 0..4 {
+        out[w * 4..w * 4 + 4].copy_from_slice(&lanes.val[w][lane].to_le_bytes());
+    }
+    out
+}
+
+/// Extract lane `lane`'s 32-byte chain key.
+fn extract_lane_key(lanes: &WotsLanesX16, lane: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for w in 0..8 {
+        out[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+    }
+    out
+}
+
+/// Walk `steps` chain steps from `val` at position `pos` on one chain
+/// (the scalar single-chain path, used for at most one leftover lane).
 #[inline]
 fn walk(key: &[u8; 32], val: &[u8; DIGEST_LEN], pos: u32, steps: usize) -> [u8; DIGEST_LEN] {
-    let mut cur = *val;
-    let mut p = pos;
-    for _ in 0..steps {
-        let block = step_block(&cur, p);
-        cur = blake3::keyed_hash(key, &block).as_bytes()[..DIGEST_LEN]
-            .try_into()
-            .unwrap_or([0; DIGEST_LEN]);
-        p = p.wrapping_add(1);
-    }
-    cur
+    let mut buf = [0_u8; 64];
+    buf[44..60].copy_from_slice(val);
+    buf[60..64].copy_from_slice(&pos.to_le_bytes());
+    step_chain_single(key, &mut buf, steps);
+    let mut out = [0u8; DIGEST_LEN];
+    out.copy_from_slice(&buf[44..60]);
+    out
 }
 
-/// Key hash `K_c`: `BLAKE3(label || counter_le || chain_ends)[..16]`
-/// where `chain_ends` are the 16 chain values after 255 steps — the
-/// public key state of the account at counter `c`.
-fn key_hash(master_seed: &[u8; 32], label: &[u8; DIGEST_LEN], counter: u64) -> [u8; DIGEST_LEN] {
+/// Key hash `K_c`: `BLAKE3(label ‖ counter_le ‖ chain_ends)[..16]` where
+/// `chain_ends` are the 16 chain values after 255 steps — the public key
+/// state of the account at counter `c`. All 16 chains step in ONE
+/// `step_wots_x16` pass.
+fn key_hash_raw(master_seed: &[u8; 32], label: &[u8; DIGEST_LEN], counter: u64) -> [u8; DIGEST_LEN] {
+    let prefix = prefix_words(label, counter);
+    let starts = secret_starts(master_seed, counter);
+    let mut lanes = WotsLanesX16::default();
+    derive_chain_keys_x16(&prefix, &mut lanes.key);
+    for (i, start) in starts.iter().enumerate() {
+        set_lane(&mut lanes, i, 0, &start);
+    }
+    step_wots_x16(&mut lanes, usize::from(STEPS));
     let mut pk_input = [0_u8; PK_INPUT_LEN];
     pk_input[..16].copy_from_slice(label);
     pk_input[16..24].copy_from_slice(&counter.to_le_bytes());
     for i in 0..CHAINS {
-        let key = chain_key(label, counter, i as u8);
-        let start = chain_start(master_seed, counter, i as u8);
-        let end = walk(&key, &start, 0, usize::from(STEPS));
+        let end = extract_lane(&lanes, i);
         pk_input[24 + i * DIGEST_LEN..24 + (i + 1) * DIGEST_LEN].copy_from_slice(&end);
     }
-    blake3::hash(&pk_input).as_bytes()[..DIGEST_LEN]
-        .try_into()
-        .unwrap_or([0; DIGEST_LEN])
+    hash16(&pk_input)
 }
 
-/// Message-digest input: `label || counter_le || salt || next_key_hash || msg`.
+/// Message-digest input: `label ‖ counter_le ‖ salt ‖ next_key_hash ‖ msg`.
 #[inline]
 fn msg_input(
     label: &[u8; DIGEST_LEN],
@@ -129,6 +174,55 @@ fn msg_input(
     buf[40..56].copy_from_slice(next_key_hash);
     buf[56..].copy_from_slice(msg);
     buf
+}
+
+/// Walk all 16 chains from their per-lane starts to per-lane targets
+/// (min-step lane scheduling; at most one lane finishes on the scalar
+/// path). Returns the 16 revealed chain values.
+fn walk_chains_to_targets(
+    prefix: &[u32; 6],
+    starts: &[[u8; DIGEST_LEN]; CHAINS],
+    targets: &[u8; DIGEST_LEN],
+) -> [[u8; DIGEST_LEN]; CHAINS] {
+    let mut lanes = WotsLanesX16::default();
+    derive_chain_keys_x16(prefix, &mut lanes.key);
+    let mut chains = *starts;
+    let mut rem = [0u16; CHAINS];
+    let mut active = 0usize;
+    for (i, (&start, &target)) in starts.iter().zip(targets.iter()).enumerate() {
+        set_lane(&mut lanes, i, 0, &start);
+        let d = u16::from(target);
+        rem[i] = d;
+        if d > 0 {
+            active += 1;
+        }
+    }
+    while active >= 2 {
+        let mut min_step = u16::MAX;
+        for &r in &rem {
+            if r > 0 && r < min_step {
+                min_step = r;
+            }
+        }
+        step_wots_x16(&mut lanes, min_step as usize);
+        for i in 0..CHAINS {
+            if rem[i] > 0 {
+                rem[i] -= min_step;
+                if rem[i] == 0 {
+                    chains[i] = extract_lane(&lanes, i);
+                    active -= 1;
+                }
+            }
+        }
+    }
+    for i in 0..CHAINS {
+        if rem[i] > 0 {
+            let key = extract_lane_key(&lanes, i);
+            let cur = extract_lane(&lanes, i);
+            chains[i] = walk(&key, &cur, lanes.pos[i], rem[i] as usize);
+        }
+    }
+    chains
 }
 
 /// The 272-byte WOTS+C signature: 16 chain values at positions
@@ -173,7 +267,7 @@ impl HashChainSig {
 }
 
 /// The 288-byte steady-state auth payload attached to a message:
-/// `next_key_hash || sig`.
+/// `next_key_hash ‖ sig`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashChainAuth {
     /// The committed public key state for the *next* counter (`K_{c+1}`).
@@ -230,7 +324,7 @@ impl Account {
         let mut buf = [0_u8; MASTER_DOMAIN.len() + 8];
         buf[..MASTER_DOMAIN.len()].copy_from_slice(MASTER_DOMAIN);
         buf[MASTER_DOMAIN.len()..].copy_from_slice(&seed.to_le_bytes());
-        let master_seed: [u8; 32] = *blake3::hash(&buf).as_bytes();
+        let master_seed: [u8; 32] = hash(&buf);
         Self::from_master_seed(master_seed)
     }
 
@@ -240,16 +334,13 @@ impl Account {
         let mut lbl_buf = [0_u8; LABEL_DOMAIN.len() + 32];
         lbl_buf[..LABEL_DOMAIN.len()].copy_from_slice(LABEL_DOMAIN);
         lbl_buf[LABEL_DOMAIN.len()..].copy_from_slice(&master_seed);
-        let label: [u8; DIGEST_LEN] = blake3::hash(&lbl_buf).as_bytes()[..DIGEST_LEN]
-            .try_into()
-            .unwrap_or([0; DIGEST_LEN]);
-        let initial_key_hash = key_hash(&master_seed, &label, 0);
+        let label = hash16(&lbl_buf);
+        let initial_key_hash = key_hash_raw(&master_seed, &label, 0);
         let mut addr_buf = [0_u8; 32];
         addr_buf[..16].copy_from_slice(&label);
         addr_buf[16..32].copy_from_slice(&initial_key_hash);
-        let address: [u8; 20] = blake3::hash(&addr_buf).as_bytes()[12..32]
-            .try_into()
-            .unwrap_or([0; 20]);
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&hash(&addr_buf)[12..32]);
         Self {
             master_seed,
             label,
@@ -271,7 +362,7 @@ impl Account {
         self.initial_key_hash
     }
 
-    /// The account identifier: `BLAKE3(label || K_0)[12..32]`
+    /// The account identifier: `BLAKE3(label ‖ K_0)[12..32]`
     /// (commonware's EVM-style derivation).
     #[must_use]
     pub fn address(&self) -> [u8; 20] {
@@ -284,15 +375,16 @@ impl Account {
         if counter == 0 {
             return self.initial_key_hash;
         }
-        key_hash(&self.master_seed, &self.label, counter)
+        key_hash_raw(&self.master_seed, &self.label, counter)
     }
 
     /// Sign one 32-byte message at `counter`, committing `next_key_hash`
     /// (normally `K_{counter + 1}`).
     ///
-    /// Cost profile: ~3,978 salt-grinding hashes (average) + 2,585 chain
-    /// steps (the digit sum) + the next-key derivation (4,080 step
-    /// hashes at the *signer*), all vectorizable keyed BLAKE3.
+    /// Cost profile: ~3,978 salt-grinding hashes (average, 16 per round
+    /// via `hash_x16`) + 2,585 chain steps (the digit sum) + the
+    /// next-key derivation (4,080 step hashes) — all 16-lane AVX-512
+    /// BLAKE3 under the zoda-math engine.
     #[must_use]
     pub fn sign(
         &self,
@@ -300,17 +392,19 @@ impl Account {
         next_key_hash: [u8; DIGEST_LEN],
         msg: &[u8; 32],
     ) -> HashChainSig {
-        // 1) Salt grinding until the digest's 16 bytes sum to TARGET_SUM.
+        // 1) Salt grinding until the digest's 16 bytes sum to TARGET_SUM,
+        //    16 candidate digests per round through the x16 engine.
         let mut salt_buf = Vec::with_capacity(SALT_DOMAIN.len() + 32 + 8 + DIGEST_LEN + 32);
         salt_buf.extend_from_slice(SALT_DOMAIN);
         salt_buf.extend_from_slice(&self.master_seed);
         salt_buf.extend_from_slice(&counter.to_le_bytes());
         salt_buf.extend_from_slice(&next_key_hash);
         salt_buf.extend_from_slice(msg);
-        let salt_base: [u8; DIGEST_LEN] = blake3::hash(&salt_buf).as_bytes()[..DIGEST_LEN]
-            .try_into()
-            .unwrap_or([0; DIGEST_LEN]);
+        let salt_base = hash16(&salt_buf);
 
+        let base_msg = msg_input(&self.label, counter, &salt_base, &next_key_hash, msg);
+        let mut msg_bufs = [base_msg; 16];
+        let mut salts = [salt_base; 16];
         let mut attempt: u64 = 0;
         let (winning_salt, winning_digits) = 'grind: loop {
             for lane in 0..16_u64 {
@@ -319,29 +413,25 @@ impl Account {
                 for j in 0..8 {
                     salt[j] ^= a_le[j];
                 }
-                let input = msg_input(&self.label, counter, &salt, &next_key_hash, msg);
-                let digest: [u8; DIGEST_LEN] = blake3::hash(&input).as_bytes()[..DIGEST_LEN]
-                    .try_into()
-                    .unwrap_or([0; DIGEST_LEN]);
-                if digit_sum(&digest) == TARGET_SUM {
-                    break 'grind (salt, digest);
+                salts[lane as usize] = salt;
+                msg_bufs[lane as usize][24..40].copy_from_slice(&salt);
+            }
+            let refs: [&[u8]; 16] = std::array::from_fn(|i| msg_bufs[i].as_slice());
+            let digests = hash_x16(refs);
+            for (lane, digest) in digests.iter().enumerate() {
+                let digits: [u8; DIGEST_LEN] =
+                    digest[..DIGEST_LEN].try_into().unwrap_or([0; DIGEST_LEN]);
+                if digit_sum(&digits) == TARGET_SUM {
+                    break 'grind (salts[lane], digits);
                 }
             }
             attempt += 16;
         };
 
         // 2) Walk each chain from its secret start to position d_i.
-        let mut chains = [[0_u8; DIGEST_LEN]; CHAINS];
-        for i in 0..CHAINS {
-            let d = winning_digits[i];
-            if d == 0 {
-                chains[i] = chain_start(&self.master_seed, counter, i as u8);
-                continue;
-            }
-            let key = chain_key(&self.label, counter, i as u8);
-            let start = chain_start(&self.master_seed, counter, i as u8);
-            chains[i] = walk(&key, &start, 0, usize::from(d));
-        }
+        let prefix = prefix_words(&self.label, counter);
+        let starts = secret_starts(&self.master_seed, counter);
+        let chains = walk_chains_to_targets(&prefix, &starts, &winning_digits);
 
         HashChainSig {
             chains,
@@ -381,8 +471,8 @@ pub struct VerifyItem<'a> {
 /// Verify one WOTS+C signature against `expected_key_hash`.
 ///
 /// Walks `sum(255 − d_i) = 1,495` chain steps (the −27% verifier win)
-/// plus two hashes (message digest and key-hash commitment) — all
-/// vectorizable keyed BLAKE3.
+/// plus two hashes — the walks run through the 16-lane AVX-512 engine
+/// with min-step lane scheduling.
 #[must_use]
 pub fn verify_one(item: &VerifyItem<'_>) -> bool {
     // 1) Re-derive the ground message digest and check the target sum.
@@ -393,34 +483,64 @@ pub fn verify_one(item: &VerifyItem<'_>) -> bool {
         &item.next_key_hash,
         item.msg,
     );
-    let digest: [u8; DIGEST_LEN] = blake3::hash(&input).as_bytes()[..DIGEST_LEN]
-        .try_into()
-        .unwrap_or([0; DIGEST_LEN]);
+    let digest = hash16(&input);
     if digit_sum(&digest) != TARGET_SUM {
         return false;
     }
 
-    // 2) Walk each chain from its revealed position to the end (255).
-    let mut pk_input = [0_u8; PK_INPUT_LEN];
-    pk_input[..16].copy_from_slice(&item.label);
-    pk_input[16..24].copy_from_slice(&item.counter.to_le_bytes());
+    // 2) Walk each chain from its revealed position to the end (255):
+    //    per-lane target = 255 - d_i, per-lane start = the revealed value
+    //    at position d_i.
+    let prefix = prefix_words(&item.label, item.counter);
+    let mut lanes = WotsLanesX16::default();
+    derive_chain_keys_x16(&prefix, &mut lanes.key);
+    let mut rem = [0u16; CHAINS];
+    let mut ends = [[0u8; DIGEST_LEN]; CHAINS];
+    let mut active = 0usize;
     for i in 0..CHAINS {
-        let d = digest[i];
-        let key = chain_key(&item.label, item.counter, i as u8);
-        let end = walk(
-            &key,
-            &item.sig.chains[i],
-            u32::from(d),
-            usize::from(STEPS - d),
-        );
-        pk_input[24 + i * DIGEST_LEN..24 + (i + 1) * DIGEST_LEN].copy_from_slice(&end);
+        let d = u32::from(digest[i]);
+        set_lane(&mut lanes, i, d, &item.sig.chains[i]);
+        let r = u16::from(STEPS - digest[i]);
+        rem[i] = r;
+        ends[i] = item.sig.chains[i];
+        if r > 0 {
+            active += 1;
+        }
+    }
+    while active >= 2 {
+        let mut min_step = u16::MAX;
+        for &r in &rem {
+            if r > 0 && r < min_step {
+                min_step = r;
+            }
+        }
+        step_wots_x16(&mut lanes, min_step as usize);
+        for i in 0..CHAINS {
+            if rem[i] > 0 {
+                rem[i] -= min_step;
+                if rem[i] == 0 {
+                    ends[i] = extract_lane(&lanes, i);
+                    active -= 1;
+                }
+            }
+        }
+    }
+    for i in 0..CHAINS {
+        if rem[i] > 0 {
+            let key = extract_lane_key(&lanes, i);
+            let cur = extract_lane(&lanes, i);
+            ends[i] = walk(&key, &cur, lanes.pos[i], rem[i] as usize);
+        }
     }
 
     // 3) The chain ends must commit to the stored public key state.
-    let computed: [u8; DIGEST_LEN] = blake3::hash(&pk_input).as_bytes()[..DIGEST_LEN]
-        .try_into()
-        .unwrap_or([0; DIGEST_LEN]);
-    computed == item.expected_key_hash
+    let mut pk_input = [0_u8; PK_INPUT_LEN];
+    pk_input[..16].copy_from_slice(&item.label);
+    pk_input[16..24].copy_from_slice(&item.counter.to_le_bytes());
+    for (i, end) in ends.iter().enumerate() {
+        pk_input[24 + i * DIGEST_LEN..24 + (i + 1) * DIGEST_LEN].copy_from_slice(end);
+    }
+    hash16(&pk_input) == item.expected_key_hash
 }
 
 #[cfg(test)]
@@ -570,9 +690,7 @@ mod tests {
             &auth.next_key_hash,
             &[8_u8; 32],
         );
-        let digest: [u8; DIGEST_LEN] = blake3::hash(&input).as_bytes()[..DIGEST_LEN]
-            .try_into()
-            .unwrap_or([0; DIGEST_LEN]);
+        let digest = hash16(&input);
         assert_eq!(digit_sum(&digest), TARGET_SUM);
     }
 
@@ -596,11 +714,181 @@ mod tests {
 
     #[test]
     fn sizes_match_the_pr_6086_wire_format() {
-        // 288-byte steady-state auth, exactly as in the reference stack.
         assert_eq!(AUTH_SIZE, 288);
         assert_eq!(SIG_SIZE, 272);
         assert_eq!(CHAINS, 16);
         assert_eq!(STEPS, 255);
         assert_eq!(TARGET_SUM, 2_585);
+    }
+}
+
+/// Cross-validation against the reference `blake3` crate (dev-dependency):
+/// every digest the account machinery computes must be byte-identical to
+/// the reference implementation, proving the in-crate 16-lane engine
+/// (and its scalar core) against audited upstream code.
+#[cfg(test)]
+mod cross_validation {
+    use super::*;
+
+    fn payload(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hash_matches_reference_blake3() {
+        for len in [
+            0usize, 1, 2, 25, 41, 64, 65, 88, 130, 280, 512, 1024, 1025, 2048, 5000, 16384,
+        ] {
+            let msg = payload(len, 0xDEAD_BEEF_CAFE_1234);
+            assert_eq!(
+                hash(&msg),
+                *blake3::hash(&msg).as_bytes(),
+                "hash mismatch at len {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_hash_matches_reference_blake3() {
+        let key = [0x5Au8; 32];
+        let mut buf = [0u8; 64];
+        buf[44..60].copy_from_slice(&[0x42u8; 16]);
+        buf[60..64].copy_from_slice(&7u32.to_le_bytes());
+        let d = zoda_math::blake3::keyed_hash(&key, &buf);
+        assert_eq!(d, *blake3::keyed_hash(&key, &buf).as_bytes());
+        let mut buf2 = [0u8; 44];
+        buf2[..41].copy_from_slice(&payload(41, 99));
+        let d2 = zoda_math::blake3::keyed_hash(&key, &buf2);
+        assert_eq!(d2, *blake3::keyed_hash(&key, &buf2).as_bytes());
+    }
+
+    #[test]
+    fn hash_x16_matches_reference_blake3() {
+        let msgs: Vec<Vec<u8>> = (0..16)
+            .map(|i| payload(88, 0x1234_5678_9ABC_DEF0 + i as u64))
+            .collect();
+        let refs: [&[u8]; 16] = std::array::from_fn(|i| msgs[i].as_slice());
+        let got = hash_x16(refs);
+        for (i, digest) in got.iter().enumerate() {
+            assert_eq!(
+                *digest,
+                *blake3::hash(msgs[i].as_slice()).as_bytes(),
+                "lane {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_wots_lanes_match_reference_keyed_hash() {
+        let prefix = [11u32, 22, 33, 44, 55, 66];
+        let mut lanes = WotsLanesX16::default();
+        derive_chain_keys_x16(&prefix, &mut lanes.key);
+        // reference keys
+        let mut prefix_buf = [0u8; 25];
+        for w in 0..6 {
+            prefix_buf[w * 4..w * 4 + 4].copy_from_slice(&prefix[w].to_le_bytes());
+        }
+        for lane in 0..16 {
+            let mut k_in = prefix_buf;
+            k_in[24] = lane as u8;
+            let k_ref = *blake3::hash(&k_in).as_bytes();
+            let mut k_got = [0u8; 32];
+            for w in 0..8 {
+                k_got[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+            }
+            assert_eq!(k_got, k_ref, "chain key lane {lane}");
+        }
+        // reference chain steps
+        let val = [(3u8).wrapping_mul(29).wrapping_add(7); 16];
+        for lane in 0..16 {
+            for w in 0..4 {
+                lanes.val[w][lane] =
+                    u32::from_le_bytes(val[w * 4..w * 4 + 4].try_into().unwrap_or([0; 4]));
+            }
+            lanes.pos[lane] = 5;
+        }
+        step_wots_x16(&mut lanes, 61);
+        for lane in 0..16 {
+            let mut k_got = [0u8; 32];
+            for w in 0..8 {
+                k_got[w * 4..w * 4 + 4].copy_from_slice(&lanes.key[w][lane].to_le_bytes());
+            }
+            let mut buf = [0u8; 64];
+            buf[44..60].copy_from_slice(&val);
+            buf[60..64].copy_from_slice(&5u32.to_le_bytes());
+            let mut cur = buf;
+            for _ in 0..61 {
+                let d = blake3::keyed_hash(&k_got, &cur);
+                cur[44..60].copy_from_slice(&d.as_bytes()[..16]);
+                let pos = u32::from_le_bytes([
+                    cur[60], cur[61], cur[62], cur[63],
+                ]) + 1;
+                cur[60..64].copy_from_slice(&pos.to_le_bytes());
+            }
+            let mut got = [0u8; 16];
+            for w in 0..4 {
+                got[w * 4..w * 4 + 4].copy_from_slice(&lanes.val[w][lane].to_le_bytes());
+            }
+            assert_eq!(got.as_slice(), &cur[44..60], "lane {lane}");
+            assert_eq!(lanes.pos[lane], 5 + 61);
+        }
+    }
+
+    #[test]
+    fn account_key_hash_matches_pure_blake3_reference() {
+        // K_2 recomputed with the reference crate, straight from the spec.
+        let acct = Account::from_seed(12345);
+        let counter = 2u64;
+        let master = acct.master_seed_bytes();
+        let label = acct.label();
+        let mut ends = [[0u8; 16]; 16];
+        for i in 0..16 {
+            // chain key
+            let mut k_in = [0u8; 25];
+            k_in[..16].copy_from_slice(&label);
+            k_in[16..24].copy_from_slice(&counter.to_le_bytes());
+            k_in[24] = i as u8;
+            let key = *blake3::hash(&k_in).as_bytes();
+            // start
+            let mut s_in = [0u8; 41];
+            s_in[..32].copy_from_slice(&master);
+            s_in[32..40].copy_from_slice(&counter.to_le_bytes());
+            s_in[40] = i as u8;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&blake3::hash(&s_in).as_bytes()[..16]);
+            // 255 steps
+            for pos in 0u32..255 {
+                let mut block = [0u8; 64];
+                block[44..60].copy_from_slice(&cur);
+                block[60..64].copy_from_slice(&pos.to_le_bytes());
+                cur.copy_from_slice(&blake3::keyed_hash(&key, &block).as_bytes()[..16]);
+            }
+            ends[i] = cur;
+        }
+        let mut pk_in = [0u8; 280];
+        pk_in[..16].copy_from_slice(&label);
+        pk_in[16..24].copy_from_slice(&counter.to_le_bytes());
+        for (i, end) in ends.iter().enumerate() {
+            pk_in[24 + i * 16..24 + (i + 1) * 16].copy_from_slice(end);
+        }
+        let expected: [u8; 16] =
+            blake3::hash(&pk_in).as_bytes()[..16].try_into().unwrap_or([0; 16]);
+        assert_eq!(acct.key_hash(2), expected);
+    }
+}
+
+#[cfg(test)]
+impl Account {
+    /// Test-only access to the master seed (cross-validation oracle).
+    fn master_seed_bytes(&self) -> [u8; 32] {
+        self.master_seed
     }
 }

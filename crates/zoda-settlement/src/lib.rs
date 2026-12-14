@@ -37,6 +37,7 @@
 pub mod anchor;
 pub mod avx512;
 pub mod field;
+pub mod net;
 pub mod node;
 pub mod parallel;
 pub mod pipeline;
@@ -44,7 +45,8 @@ pub mod rs;
 pub mod sampling;
 
 pub use anchor::{
-    BatchCommitment, L1Anchor, AnchorLedger, DEFAULT_ANCHOR_CADENCE, ANCHOR_DOMAIN,
+    AnchorScheme, BatchCommitment, L1Anchor, AnchorLedger, DEFAULT_ANCHOR_CADENCE,
+    ANCHOR_DOMAIN, SLH_DSA_128S_SIG_LEN, WOTS_C_AUTH_LEN, verify_chain,
 };
 pub use node::{
     run_settlement_loop, LoopOutcome, LoopSummary, LoopTimings, SamplingSummary,
