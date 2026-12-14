@@ -1,0 +1,9 @@
+[package]
+name = "zoda-wots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WOTS+C stateful hash-chain signatures over vectorized keyed BLAKE3 (the commonwarexyz/monorepo PR #6086 technique inventory) — the hash-based successor candidate to SLH-DSA for settlement anchors on the zoda DA stack"
+
+[dependencies]
+blake3 = "1"

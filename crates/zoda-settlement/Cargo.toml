@@ -1,0 +1,12 @@
+[package]
+name = "zoda-settlement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reed-Solomon erasure-coded settlement DA: systematic Cauchy RS over GF(2^31-1) with runtime-dispatched AVX-512 16-lane kernels, shard Merkle roots, ML-DSA custody certificates and ML-KEM+ChaCha20-Poly1305 shard sealing — the layer that breaks the L1 blob capacity bottleneck"
+
+[dependencies]
+zoda-math = { path = "../zoda-math" }
+zoda-stdpq = { path = "../zoda-stdpq" }
+zoda-core = { path = "../zoda-core" }
+zoda-das = { path = "../zoda-das" }

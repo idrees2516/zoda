@@ -746,6 +746,410 @@ fn main() {
         }
     }
 
+    // ---------------- settlement DA: AVX-512 RS + standardized PQ ----------------
+    if filter.is_empty() || filter == "settlement" {
+        use zoda_settlement::avx512;
+        use zoda_settlement::field;
+        use zoda_settlement::pipeline::{
+            collect_certificates, distribute, verify_availability, Custodian, SettlementBatch,
+            ShardedBatch,
+        };
+        use zoda_settlement::rs::{decode as rs_decode, encode as rs_encode, RsConfig};
+
+        println!();
+        println!("-- settlement DA -- kernel: {}", avx512::kernel_name());
+
+        // 16-lane kernel throughput: 1 MiB of field elements
+        let elems = 1 << 20; // 1 Mi of u32 = 4 MiB
+        let mut src = vec![0u32; elems];
+        let mut acc = vec![0u32; elems];
+        for i in 0..elems {
+            src[i] = ((i as u64 * 2654435761 + 7) % field::P as u64) as u32;
+            acc[i] = ((i as u64 * 40503 + 3) % field::P as u64) as u32;
+        }
+        let coef = 0x5A5A_5A5A_u32 % field::P;
+        results.push(bench(
+            "madd_vec 4MiB (16-lane dispatch)",
+            "GF(2^31-1) kernel",
+            20,
+            || {
+                avx512::madd_vec(&src, &mut acc, coef);
+                acc[0]
+            },
+        ));
+        let mut acc2 = vec![0u32; elems];
+        for i in 0..elems {
+            acc2[i] = ((i as u64 * 40503 + 3) % field::P as u64) as u32;
+        }
+        results.push(bench(
+            "madd_vec 4MiB (scalar reference)",
+            "speedup baseline",
+            3,
+            || {
+                for i in 0..elems {
+                    acc2[i] = field::madd(acc2[i], coef, src[i]);
+                }
+                acc2[0]
+            },
+        ));
+
+        // RS encode / decode at three production configs
+        let mut payload_seed = 12345u64;
+        let mut next_byte = || {
+            payload_seed ^= payload_seed << 13;
+            payload_seed ^= payload_seed >> 7;
+            payload_seed ^= payload_seed << 17;
+            (payload_seed >> 32) as u8
+        };
+        for &(k, n, payload_kb) in
+            &[(16usize, 32usize, 256usize), (32, 64, 1024), (64, 128, 1024)]
+        {
+            let payload: Vec<u8> = (0..payload_kb * 1024).map(|_| next_byte()).collect();
+            let batch = SettlementBatch::new(payload.clone());
+            let cfg = RsConfig::new(k, n);
+            let sharded = ShardedBatch::encode(&batch, cfg);
+            let data_mb = payload.len() as f64 / 1e6;
+            let parity_mb = data_mb * (n - k) as f64 / k as f64;
+            results.push(Timed {
+                name: format!("RS encode k={} n={} ({}KB)", k, n, payload_kb),
+                ns: 0,
+                note: String::new(),
+            });
+            // re-time precisely
+            let t0 = Instant::now();
+            let iters = 5;
+            for _ in 0..iters {
+                let _ = ShardedBatch::encode(&batch, cfg);
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            results.pop();
+            results.push(Timed {
+                name: format!("RS encode k={} n={} ({}KB)", k, n, payload_kb),
+                ns: (dt * 1e9) as u128,
+                note: format!(
+                    "{:.2} MB/s data, {:.2} MB/s encoded [{} iters]",
+                    data_mb / dt,
+                    (data_mb + parity_mb) / dt,
+                    iters
+                ),
+            });
+            // decode: keep only the last k shards (all parity + tail)
+            let present: Vec<(usize, Vec<u8>)> = (n - k..n)
+                .map(|i| (i, sharded.shard_bytes[i].clone()))
+                .collect();
+            let t0 = Instant::now();
+            let iters = 3;
+            let mut ok = true;
+            for _ in 0..iters {
+                ok = ok && sharded.recover(&present) == Some(payload.clone());
+            }
+            let dt = t0.elapsed().as_secs_f64() / iters as f64;
+            assert!(ok, "recovery failed for k={} n={}", k, n);
+            results.push(Timed {
+                name: format!("RS decode k={} n={} ({}KB)", k, n, payload_kb),
+                ns: (dt * 1e9) as u128,
+                note: format!("{:.2} MB/s data [{} iters]", data_mb / dt, iters),
+            });
+            let _ = rs_encode;
+            let _ = rs_decode;
+        }
+
+        // standardized PQ primitives
+        use zoda_stdpq::hashsign::AnchorSigner;
+        use zoda_stdpq::identity::NodeIdentity;
+        use zoda_stdpq::seal::{self, CustodianKeys};
+
+        let id = NodeIdentity::generate();
+        let msg = b"custody attestation benchmark payload 0123456789";
+        results.push(bench("ML-DSA-65 sign (deterministic)", "FIPS 204 / ml-dsa crate", 50, || {
+            id.sign("bench", msg)
+        }));
+        let pk = id.public_key();
+        let sig = id.sign("bench", msg);
+        results.push(bench("ML-DSA-65 verify", "FIPS 204 / ml-dsa crate", 100, || {
+            zoda_stdpq::identity::verify(&pk, "bench", msg, &sig)
+        }));
+
+        let keys = CustodianKeys::generate();
+        let body: Vec<u8> = (0..131072).map(|_| next_byte()).collect();
+        let aad = b"bench;aad";
+        results.push(bench(
+            "ML-KEM-768 encaps + SHAKE KDF + ChaCha20-Poly1305 seal (128KiB)",
+            "FIPS 203 + 202 + RFC 8439",
+            20,
+            || {
+                seal::seal(&keys.encapsulation_key, &body, aad).unwrap();
+            },
+        ));
+        let sealed = seal::seal(&keys.encapsulation_key, &body, aad).unwrap();
+        results.push(bench(
+            "ML-KEM-768 decaps + ChaCha20-Poly1305 open (128KiB)",
+            "FIPS 203 + RFC 8439",
+            20,
+            || {
+                seal::open(&keys.seed, &sealed, aad).unwrap()
+            },
+        ));
+
+        // SLH-DSA anchor (hash-based, long-term settlement roots)
+        let anchor = AnchorSigner::generate();
+        let root = [7u8; 32];
+        results.push(bench("SLH-DSA-128s sign anchor", "FIPS 205 / slh-dsa crate", 3, || {
+            anchor.sign("settlement-anchor/v1", &root)
+        }));
+        let apk = anchor.public_key();
+        let asig = anchor.sign("settlement-anchor/v1", &root);
+        results.push(bench("SLH-DSA-128s verify anchor", "FIPS 205 / slh-dsa crate", 10, || {
+            zoda_stdpq::hashsign::verify(&apk, "settlement-anchor/v1", &root, &asig)
+        }));
+
+        // end-to-end settlement distribution round (256 KiB, k=16, n=32, 32 custodians)
+        let payload: Vec<u8> = (0..256 * 1024).map(|_| next_byte()).collect();
+        let batch = SettlementBatch::new(payload.clone());
+        let sharded = ShardedBatch::encode(&batch, RsConfig::new(16, 32));
+        let custodians: Vec<Custodian> = (0..32).map(|_| Custodian::generate()).collect();
+        let t0 = Instant::now();
+        let dist = distribute(&sharded, &custodians).unwrap();
+        let mut opened: Vec<Option<Vec<u8>>> = Vec::with_capacity(32);
+        for (i, c) in custodians.iter().enumerate() {
+            let mut aad = Vec::with_capacity(40);
+            aad.extend_from_slice(&sharded.batch_id);
+            aad.extend_from_slice(&(i as u32).to_le_bytes());
+            aad.extend_from_slice(&sharded.merkle_root);
+            opened.push(c.open_sealed(&dist.sealed[i], &aad).ok());
+        }
+        let certs = collect_certificates(&sharded, &custodians, &opened);
+        let quorum = verify_availability(&certs, 16).unwrap();
+        let present: Vec<(usize, Vec<u8>)> = (16..32)
+            .map(|i| (i, opened[i].clone().unwrap()))
+            .collect();
+        let recovered = sharded.recover(&present).unwrap();
+        assert_eq!(recovered, payload);
+        assert_eq!(quorum.signers, 32);
+        let dt = t0.elapsed().as_secs_f64();
+        results.push(Timed {
+            name: "e2e settlement round (256KiB, k16n32, 32 custodians)".to_string(),
+            ns: (dt * 1e9) as u128,
+            note: format!(
+                "{:.2} MB/s incl. 32x seal+open+attest+quorum+recover",
+                payload.len() as f64 / 1e6 / dt
+            ),
+        });
+    }
+
+    // ---------------- node settlement loop (parallel committee + anchor cadence) ----------------
+    if filter.is_empty() || filter == "settle-loop" {
+        use zoda_settlement::node::{
+            run_settlement_loop, SettlementLoop, SettlementLoopConfig, TensorSamplingConfig,
+        };
+        use zoda_settlement::parallel::{
+            collect_certificates_parallel, distribute_parallel, open_all_parallel,
+        };
+        use zoda_settlement::rs::RsConfig;
+        use zoda_settlement::{Custodian, SettlementBatch, ShardedBatch};
+
+        let batches: usize = std::env::var("ZB_SETTLE_BATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let payload_len: usize = 128 * 1024; // one blob-equivalent per batch
+
+        let mut seed = 987654321u64;
+        let mut next_byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u8
+        };
+        let payloads: Vec<Vec<u8>> = (0..batches)
+            .map(|_| (0..payload_len).map(|_| next_byte()).collect())
+            .collect();
+        let committee: Vec<Custodian> = (0..32).map(|_| Custodian::generate()).collect();
+
+        // committee-round thread ladder: seal → open → attest
+        let sharded0 = ShardedBatch::encode(
+            &SettlementBatch::new(payloads[0].clone()),
+            RsConfig::new(16, 32),
+        );
+        for &t in &[1usize, 2, 4, 8, 16, 32] {
+            let t0 = Instant::now();
+            let dist = distribute_parallel(&sharded0, &committee, t).unwrap();
+            let opened = open_all_parallel(&sharded0, &committee, &dist, t);
+            let certs = collect_certificates_parallel(&sharded0, &committee, &opened, t);
+            let dt = t0.elapsed().as_secs_f64();
+            assert!(certs.verify_quorum(22).is_ok(), "quorum at t={}", t);
+            results.push(Timed {
+                name: format!("committee round 32 custodians, {} thread(s)", t),
+                ns: (dt * 1e9) as u128,
+                note: format!(
+                    "32× ML-KEM seal + open + 32× ML-DSA attest + quorum [{:.0} B/µs]",
+                    payload_len as f64 / 1e6 / dt.max(1e-9) * 1e6
+                ),
+            });
+        }
+
+        // full loop, sequential committee (threads=1) for the baseline
+        let cfg_seq = SettlementLoopConfig {
+            rs: RsConfig::new(16, 32),
+            committee: 32,
+            threshold: 22,
+            anchor_cadence: 64,
+            threads: 1,
+            sampling: None,
+        };
+        let (seq_summary, _) = run_settlement_loop(payloads.clone(), cfg_seq.clone());
+        results.push(Timed {
+            name: "settlement loop, sequential committee (128KiB/batch)".to_string(),
+            ns: (1e9 / seq_summary.batches_per_sec.max(1e-9)) as u128,
+            note: format!(
+                "{:.1} batches/s, {:.2} MB/s, mean PQ round {:.1} ms/batch, worst {:.1} ms",
+                seq_summary.batches_per_sec,
+                seq_summary.bytes_per_sec / 1e6,
+                (seq_summary.mean_timings.seal_us + seq_summary.mean_timings.open_us
+                    + seq_summary.mean_timings.attest_us) as f64
+                    / 1000.0,
+                seq_summary.worst_posting_us as f64 / 1000.0
+            ),
+        });
+
+        // full loop, parallel committee (auto threads)
+        let cfg_par = SettlementLoopConfig {
+            threads: 0,
+            ..cfg_seq.clone()
+        };
+        let cfg_par = SettlementLoopConfig {
+            threads: 0,
+            ..cfg_seq.clone()
+        };
+        let (par_summary, _) = run_settlement_loop(payloads.clone(), cfg_par.clone());
+        results.push(Timed {
+            name: "settlement loop, parallel committee (128KiB/batch)".to_string(),
+            ns: (1e9 / par_summary.batches_per_sec.max(1e-9)) as u128,
+            note: format!(
+                "{:.1} batches/s, {:.2} MB/s, mean PQ round {:.1} ms/batch, worst {:.1} ms, {} anchors, {:.0} B L1/batch amortized",
+                par_summary.batches_per_sec,
+                par_summary.bytes_per_sec / 1e6,
+                (par_summary.mean_timings.seal_us + par_summary.mean_timings.open_us
+                    + par_summary.mean_timings.attest_us) as f64
+                    / 1000.0,
+                par_summary.worst_posting_us as f64 / 1000.0,
+                par_summary.anchors,
+                par_summary.amortized_l1_bytes_per_batch
+            ),
+        });
+
+        // loop with light-client tensor DAS sampling active
+        let cfg_das = SettlementLoopConfig {
+            sampling: Some(TensorSamplingConfig {
+                m: 32,
+                k: 32,
+                target_miss: 2f64.powi(-40),
+                batch: 16,
+                max_samples: 256,
+            }),
+            rs: cfg_seq.rs,
+            committee: cfg_seq.committee,
+            threshold: cfg_seq.threshold,
+            anchor_cadence: cfg_seq.anchor_cadence,
+            threads: 0,
+        };
+        let (das_summary, outcomes) = run_settlement_loop(payloads.clone(), cfg_das);
+        let sampling_ok = outcomes
+            .iter()
+            .filter(|o| o.sampling.map(|s| s.available()).unwrap_or(false))
+            .count();
+        results.push(Timed {
+            name: "settlement loop + tensor DAS sampling (128KiB/batch)".to_string(),
+            ns: (1e9 / das_summary.batches_per_sec.max(1e-9)) as u128,
+            note: format!(
+                "{:.1} batches/s incl. sampling, {} sessions Available, mean sampling {:.1} ms/batch",
+                das_summary.batches_per_sec,
+                sampling_ok,
+                das_summary.mean_timings.sampling_us as f64 / 1000.0
+            ),
+        });
+
+        // amortization story: cadence 64 vs raw blob posting
+        let mut loop_small = SettlementLoop::new(SettlementLoopConfig {
+            rs: RsConfig::new(16, 32),
+            committee: 32,
+            threshold: 22,
+            anchor_cadence: 64,
+            threads: 0,
+            sampling: None,
+        });
+        for p in &payloads {
+            let _ = loop_small.settle_payload(p.clone());
+        }
+        let amort = loop_small.amortized_l1_bytes_per_batch();
+        results.push(Timed {
+            name: "L1 footprint per 128KiB batch (root amortization)".to_string(),
+            ns: 0,
+            note: format!(
+                "{:.0} B amortized vs 131,072 B raw blob — {:.0}× reduction",
+                amort,
+                131_072.0 / amort.max(1.0)
+            ),
+        });
+    }
+
+    // ---------------- WOTS+C hash-chain signatures (SLH-DSA successor evaluation) ----------------
+    if filter.is_empty() || filter == "wots" {
+        use zoda_stdpq::hashsign::AnchorSigner;
+        use zoda_wots::{Account, AUTH_SIZE, SIG_SIZE, VerifyItem};
+
+        let acct = Account::from_seed(0xC0FFEE);
+        let msg = [0xAB_u8; 32];
+
+        // key-state derivation K_0 (signer-side setup): 16 × 255 steps
+        results.push(bench("WOTS+C K_0 derive (16×255 steps)", "keyed BLAKE3", 20, || {
+            acct.key_hash(1)
+        }));
+
+        // sign at counter 0 (grinding + chain walk + next-key derive)
+        let t0 = Instant::now();
+        let auth = acct.sign_auth(0, &msg);
+        results.push(Timed {
+            name: "WOTS+C sign (grind+walk+K_{c+1})".to_string(),
+            ns: t0.elapsed().as_nanos(),
+            note: format!(
+                "{} B signature, {} B steady-state auth",
+                SIG_SIZE,
+                AUTH_SIZE
+            ),
+        });
+
+        // verify: 1,495 step hashes (the -27% verifier win)
+        let item = VerifyItem {
+            label: acct.label(),
+            counter: 0,
+            next_key_hash: auth.next_key_hash,
+            expected_key_hash: acct.initial_key_hash(),
+            msg: &msg,
+            sig: &auth.sig,
+        };
+        results.push(bench("WOTS+C verify (1,495 steps)", "keyed BLAKE3", 100, || {
+            zoda_wots::verify_one(&item)
+        }));
+
+        // SLH-DSA-128s for contrast (today's anchor signer)
+        let anchor = AnchorSigner::generate();
+        let root = [7u8; 32];
+        results.push(bench("SLH-DSA-128s sign anchor", "FIPS 205", 3, || {
+            anchor.sign("settlement-anchor/v1", &root)
+        }));
+        let apk = anchor.public_key();
+        let asig = anchor.sign("settlement-anchor/v1", &root);
+        results.push(bench("SLH-DSA-128s verify anchor", "FIPS 205", 10, || {
+            zoda_stdpq::hashsign::verify(&apk, "settlement-anchor/v1", &root, &asig).is_ok()
+        }));
+        results.push(Timed {
+            name: "auth size comparison".to_string(),
+            ns: 0,
+            note: "WOTS+C 288 B vs SLH-DSA-128s 7,856 B (27× smaller) vs ML-DSA-65 ~3,302 B".to_string(),
+        });
+    }
+
     println!();
     println!("{:=<100}", "=");
     println!("{:<58} {:>12} {:>10}   {}", "BENCHMARK", "TIME", "UNIT", "NOTES");

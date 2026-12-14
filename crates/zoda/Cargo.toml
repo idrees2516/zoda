@@ -18,3 +18,5 @@ zoda-rda = { path = "../zoda-rda" }
 zoda-archival = { path = "../zoda-archival" }
 zoda-bridges = { path = "../zoda-bridges" }
 zoda-ethrex = { path = "../zoda-ethrex" }
+zoda-stdpq = { path = "../zoda-stdpq" }
+zoda-settlement = { path = "../zoda-settlement" }

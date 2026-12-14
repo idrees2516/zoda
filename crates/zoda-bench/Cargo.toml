@@ -14,6 +14,9 @@ zoda-pq = { path = "../zoda-pq" }
 zoda-das = { path = "../zoda-das" }
 zoda-edas = { path = "../zoda-edas" }
 zoda-archival = { path = "../zoda-archival" }
+zoda-stdpq = { path = "../zoda-stdpq" }
+zoda-settlement = { path = "../zoda-settlement" }
+zoda-wots = { path = "../zoda-wots" }
 
 [[bin]]
 name = "zoda-bench"

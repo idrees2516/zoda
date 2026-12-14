@@ -13,6 +13,9 @@ members = [
     "crates/zoda-archival",
     "crates/zoda-bridges",
     "crates/zoda-ethrex",
+    "crates/zoda-stdpq",
+    "crates/zoda-settlement",
+    "crates/zoda-wots",
     "crates/zoda",
     "crates/zoda-bench",
 ]
