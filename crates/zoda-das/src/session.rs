@@ -110,10 +110,14 @@ impl PeerScore {
 /// Per-dimension sample tallies (rows or columns).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tally {
-    sampled: usize,
-    verified: usize,
-    rejected: usize,
-    missing: usize,
+    /// lines drawn (rows or columns, this dimension)
+    pub sampled: usize,
+    /// drawn lines whose proof verified
+    pub verified: usize,
+    /// drawn lines that failed verification
+    pub rejected: usize,
+    /// drawn lines no peer served
+    pub missing: usize,
 }
 
 /// Session configuration.

@@ -14,6 +14,7 @@ pub const ENC_COL: u8 = 0x02;
 const ZODA_FS_DOMAIN: &[u8] = b"ZODA-TENSOR-FIAT-SHAMIR-V1";
 
 /// Protocol parameters for one grid shape.
+#[derive(Clone)]
 pub struct ZodaParams {
     /// data rows (m)
     pub m: usize,

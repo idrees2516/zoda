@@ -22,6 +22,8 @@
 //!          [kem_ct_len u32][kem_ct][nonce 12][ct_len u32][ct]
 //!   res  = [u8 ok][if ok: [pk_len][pk][sig_len][sig][attestation 112]]
 //! PING    (3): → [u8 1]
+//! PUT_GRID (5) / SERVE_ROW (6) / SERVE_COL (7): fibre.rs — the
+//! replicated tensor-grid serving network.
 //! ```
 //!
 //! The AAD the custodian reconstructs (`batch_id ‖ shard_index ‖
@@ -33,10 +35,12 @@
 //! 1 MiB frame cap before allocation; failures close the connection
 //! (fail closed); no parsing of attacker-controlled control flow.
 
+use crate::fibre::ServingStore;
 use crate::pipeline::{shard_digest, Custodian, ShardedBatch};
 use crate::parallel::effective_threads;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use zoda_stdpq::cert::{AvailabilityCertificate, CertificateSet, CustodyAttestation};
 use zoda_stdpq::seal::{self, SealedMessage};
@@ -47,6 +51,11 @@ pub const MAX_FRAME: usize = 1 << 20;
 const OP_HELLO: u8 = 1;
 const OP_OPEN_ATTEST: u8 = 2;
 const OP_PING: u8 = 3;
+
+// Fibre serving ops (implemented in `crate::fibre`).
+pub(crate) const OP_PUT_GRID: u8 = 5;
+pub(crate) const OP_SERVE_ROW: u8 = 6;
+pub(crate) const OP_SERVE_COL: u8 = 7;
 
 /// Write one length-prefixed op frame.
 fn write_frame(stream: &mut TcpStream, op: u8, body: &[u8]) -> std::io::Result<()> {
@@ -91,9 +100,15 @@ fn take_bytes<'a>(buf: &mut &'a [u8], max: usize) -> Option<&'a [u8]> {
 }
 
 /// A running custodian service: one OS thread accepting connections.
+///
+/// Besides the shard-custody round (OPEN+ATTEST over the custodian's
+/// own ML-KEM/ML-DSA material), the service answers the fibre serving
+/// ops (PUT_GRID / SERVE_ROW / SERVE_COL) against a per-service serving
+/// store shared across its connection threads.
 pub struct CustodianService {
     local_addr: SocketAddr,
     handle: JoinHandle<std::io::Result<()>>,
+    store: Arc<StdMutex<ServingStore>>,
 }
 
 impl CustodianService {
@@ -103,6 +118,8 @@ impl CustodianService {
     pub fn spawn(custodian: Custodian, addr: &str) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
+        let store = Arc::new(StdMutex::new(ServingStore::default()));
+        let loop_store = Arc::clone(&store);
         let handle = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let mut stream = match conn {
@@ -110,13 +127,17 @@ impl CustodianService {
                     Err(_) => continue,
                 };
                 let custodian = custodian.clone();
-                std::thread::spawn(move || serve_connection(&custodian, &mut stream));
+                let store = Arc::clone(&loop_store);
+                std::thread::spawn(move || {
+                    serve_connection(&custodian, &store, &mut stream)
+                });
             }
             Ok(())
         });
         Ok(CustodianService {
             local_addr,
             handle,
+            store,
         })
     }
 
@@ -129,10 +150,27 @@ impl CustodianService {
     pub fn handle(&self) -> &JoinHandle<std::io::Result<()>> {
         &self.handle
     }
+
+    /// Mark the grid identified by `row_root` as withheld by this
+    /// service (chaos/test hook): every SERVE_ROW / SERVE_COL for it
+    /// fails from now on. Light-client failover around exactly this
+    /// failure is exercised by `fibre::tests` and the venue's outage
+    /// test; it never affects the shard-custody path.
+    pub fn withhold(&self, row_root: &[u8; 32]) {
+        let mut s = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.withheld.insert(*row_root);
+    }
 }
 
 /// Answer one connection until EOF or a malformed frame.
-fn serve_connection(custodian: &Custodian, stream: &mut TcpStream) {
+fn serve_connection(
+    custodian: &Custodian,
+    store: &Arc<StdMutex<ServingStore>>,
+    stream: &mut TcpStream,
+) {
     loop {
         let (op, body) = match read_frame(stream) {
             Ok(f) => f,
@@ -145,6 +183,9 @@ fn serve_connection(custodian: &Custodian, stream: &mut TcpStream) {
                 Ok(cert) => encode_certificate(&cert),
                 Err(_) => vec![0u8],
             },
+            OP_PUT_GRID | OP_SERVE_ROW | OP_SERVE_COL => {
+                crate::fibre::serve_request(store, op, &body)
+            }
             _ => vec![0u8], // unknown op: fail closed
         };
         if write_frame(stream, if op == OP_HELLO { OP_HELLO } else { op }, &reply).is_err() {
@@ -295,6 +336,16 @@ impl NetCustodian {
     /// The custodian's address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// One-shot framed request round-trip for any op (used by the
+    /// fibre client paths: PUT_GRID / SERVE_ROW / SERVE_COL).
+    ///
+    /// The connection stays framed and sequential, matching
+    /// [`Self::open_and_attest`].
+    pub fn request(&mut self, op: u8, body: &[u8]) -> std::io::Result<(u8, Vec<u8>)> {
+        write_frame(&mut self.stream, op, body)?;
+        read_frame(&mut self.stream)
     }
 
     /// Send one sealed shard and collect the custodian's attestation.

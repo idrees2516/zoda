@@ -37,12 +37,15 @@
 pub mod anchor;
 pub mod avx512;
 pub mod field;
+pub mod fibre;
 pub mod net;
 pub mod node;
 pub mod parallel;
 pub mod pipeline;
 pub mod rs;
 pub mod sampling;
+
+pub use fibre::{publish, FibreSampler};
 
 pub use anchor::{
     AnchorScheme, BatchCommitment, L1Anchor, AnchorLedger, DEFAULT_ANCHOR_CADENCE,
