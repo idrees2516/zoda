@@ -40,7 +40,7 @@ use crate::pipeline::{shard_digest, Custodian, ShardedBatch};
 use crate::parallel::effective_threads;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use zoda_stdpq::cert::{AvailabilityCertificate, CertificateSet, CustodyAttestation};
 use zoda_stdpq::seal::{self, SealedMessage};
@@ -108,7 +108,7 @@ fn take_bytes<'a>(buf: &mut &'a [u8], max: usize) -> Option<&'a [u8]> {
 pub struct CustodianService {
     local_addr: SocketAddr,
     handle: JoinHandle<std::io::Result<()>>,
-    store: Arc<StdMutex<ServingStore>>,
+    store: Arc<RwLock<ServingStore>>,
 }
 
 impl CustodianService {
@@ -118,7 +118,7 @@ impl CustodianService {
     pub fn spawn(custodian: Custodian, addr: &str) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
-        let store = Arc::new(StdMutex::new(ServingStore::default()));
+        let store = Arc::new(RwLock::new(ServingStore::default()));
         let loop_store = Arc::clone(&store);
         let handle = std::thread::spawn(move || {
             for conn in listener.incoming() {
@@ -159,7 +159,7 @@ impl CustodianService {
     pub fn withhold(&self, row_root: &[u8; 32]) {
         let mut s = self
             .store
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         s.withheld.insert(*row_root);
     }
@@ -168,7 +168,7 @@ impl CustodianService {
 /// Answer one connection until EOF or a malformed frame.
 fn serve_connection(
     custodian: &Custodian,
-    store: &Arc<StdMutex<ServingStore>>,
+    store: &Arc<RwLock<ServingStore>>,
     stream: &mut TcpStream,
 ) {
     loop {
@@ -405,19 +405,65 @@ impl NetCommittee {
         if ncust == 0 || n == 0 {
             return Ok(CertificateSet::new());
         }
-        // 1. Seal every shard (ML-KEM encapsulation, sequencer side).
-        let mut sealed: Vec<SealedMessage> = Vec::with_capacity(n);
-        for i in 0..n {
-            let ek = &self.custodians[i % ncust].encapsulation_key;
-            let mut aad = Vec::with_capacity(40);
-            aad.extend_from_slice(&batch.batch_id);
-            aad.extend_from_slice(&(i as u32).to_le_bytes());
-            aad.extend_from_slice(&batch.merkle_root);
-            let s = seal::seal(ek, &batch.shard_bytes[i], &aad).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, format!("seal: {e:?}"))
-            })?;
-            sealed.push(s);
+        // 1. Seal every shard (ML-KEM encapsulation, sequencer side) —
+        //    parallel: every seal targets an independent encapsulation
+        //    key, so the n encapsulations fan out across `threads`
+        //    workers and the sealed envelopes are gathered in shard
+        //    order (deterministic: indexed by shard).
+        let ek_view = &self.custodians;
+        let shard_view = &batch.shard_bytes;
+        let batch_id = &batch.batch_id;
+        let merkle_root = batch.merkle_root;
+        let seal_parts: Vec<Result<Vec<(usize, SealedMessage)>, String>> =
+            std::thread::scope(|scope| {
+                let t = effective_threads(threads, n).max(1);
+                let per = (n + t - 1) / t;
+                let mut handles = Vec::new();
+                for start in (0..n).step_by(per) {
+                    let end = (start + per).min(n);
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(end - start);
+                        for i in start..end {
+                            let ek = &ek_view[i % ncust].encapsulation_key;
+                            let mut aad = Vec::with_capacity(68);
+                            aad.extend_from_slice(batch_id);
+                            aad.extend_from_slice(&(i as u32).to_le_bytes());
+                            aad.extend_from_slice(&merkle_root);
+                            match seal::seal(ek, &shard_view[i], &aad) {
+                                Ok(s) => out.push((i, s)),
+                                Err(e) => return Err(format!("seal: {e:?}")),
+                            }
+                        }
+                        Ok(out)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("seal worker panicked".into())))
+                    .collect()
+            });
+        let mut sealed: Vec<Option<SealedMessage>> = vec![None; n];
+        let mut seal_err: Option<String> = None;
+        for part in seal_parts {
+            match part {
+                Ok(pairs) => {
+                    for (i, s) in pairs {
+                        sealed[i] = Some(s);
+                    }
+                }
+                Err(e) => seal_err = Some(e),
+            }
         }
+        if let Some(e) = seal_err {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                e,
+            ));
+        }
+        let sealed: Vec<SealedMessage> = sealed
+            .into_iter()
+            .map(|s| s.expect("every shard sealed above"))
+            .collect();
         // 2. Shard indices grouped per custodian.
         let groups: Vec<Vec<usize>> = {
             let mut g = vec![Vec::new(); ncust];

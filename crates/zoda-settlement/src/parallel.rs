@@ -207,6 +207,97 @@ pub fn collect_certificates_parallel(
     set
 }
 
+/// [`zoda_stdpq::cert::CertificateSet::verify_quorum`], parallel: the
+/// per-certificate ML-DSA verifications are independent, so they fan
+/// out across `threads` workers; the distinct-signer aggregation (the
+/// flip-flop guard included) then runs serially over the *valid*
+/// certificates in certificate order — byte-identical outcomes to the
+/// sequential [`zoda_stdpq::cert::CertificateSet::verify_quorum`],
+/// including the `BadSignature` error for a below-threshold quorum.
+///
+/// On the production shape (32 certificates) this cuts the quorum
+/// stage from `32 × ML-DSA-verify` serial to `8 × ML-DSA-verify` per
+/// worker on four cores.
+pub fn verify_quorum_parallel(
+    set: &CertificateSet,
+    threshold: usize,
+    threads: usize,
+) -> Result<zoda_stdpq::cert::QuorumResult, zoda_stdpq::StdPqError> {
+    let certs = set.certificates();
+    let n = certs.len();
+    // 1. Parallel per-certificate verification; results gathered in
+    //    chunk order, and chunk order is certificate order (contiguous
+    //    chunks), so the flattened flags align with `certs`.
+    let flags: Vec<bool> = std::thread::scope(|scope| {
+        let pieces = chunks(n, effective_threads(threads, n));
+        let handles: Vec<_> = pieces
+            .iter()
+            .map(|(start, end)| {
+                let certs: &[zoda_stdpq::cert::AvailabilityCertificate] = &certs[*start..*end];
+                scope.spawn(move || {
+                    certs
+                        .iter()
+                        .map(|cert| cert.verify().is_ok())
+                        .collect::<Vec<bool>>()
+                })
+            })
+            .collect();
+        let mut flags = vec![false; n];
+        let mut consumed = 0usize;
+        for ((start, end), h) in pieces.iter().zip(handles) {
+            match h.join() {
+                Ok(part) => {
+                    for (i, f) in (*start..*end).zip(part) {
+                        flags[i] = f;
+                    }
+                    consumed += end - start;
+                }
+                // A panicking worker contributes `false` for its whole
+                // chunk (fail closed, exactly like an invalid cert).
+                Err(_) => {
+                    consumed += end - start;
+                }
+            }
+        }
+        debug_assert_eq!(consumed, n);
+        flags
+    });
+
+    // 2. Serial aggregation over the valid certificates, in order —
+    //    the exact logic of the sequential verify_quorum.
+    let mut distinct: Vec<(Vec<u8>, zoda_stdpq::cert::CustodyAttestation)> = Vec::new();
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+    for (cert, ok) in certs.iter().zip(flags.iter()) {
+        if !ok {
+            invalid_count += 1;
+            continue;
+        }
+        valid_count += 1;
+        match distinct.iter().position(|(pk, _)| *pk == cert.custodian_pk) {
+            Some(i) => {
+                if distinct[i].1.batch_id != cert.attestation.batch_id
+                    || distinct[i].1.merkle_root != cert.attestation.merkle_root
+                {
+                    return Err(zoda_stdpq::StdPqError::BadSignature);
+                }
+            }
+            None => distinct.push((cert.custodian_pk.clone(), cert.attestation.clone())),
+        }
+    }
+    if distinct.len() >= threshold {
+        Ok(zoda_stdpq::cert::QuorumResult {
+            signers: distinct.len(),
+            valid_certificates: valid_count,
+            invalid_certificates: invalid_count,
+            batch_id: distinct[0].1.batch_id,
+            merkle_root: distinct[0].1.merkle_root,
+        })
+    } else {
+        Err(zoda_stdpq::StdPqError::BadSignature)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -381,7 +381,10 @@ pub fn verify_availability(
     set: &CertificateSet,
     threshold: usize,
 ) -> Result<QuorumResult, zoda_stdpq::StdPqError> {
-    set.verify_quorum(threshold)
+    // The per-certificate ML-DSA verifications are independent, so the
+    // quorum stage fans out across cores (identical outcomes to the
+    // sequential [`CertificateSet::verify_quorum`], fail closed).
+    crate::parallel::verify_quorum_parallel(set, threshold, 0)
 }
 
 #[cfg(test)]

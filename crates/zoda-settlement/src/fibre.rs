@@ -50,7 +50,7 @@ use crate::sampling::TensorGrid;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::{Arc, RwLock};
 use zoda_core::{Matrix, ZodaParams, ZodaProver, ZodaPublic};
 use zoda_das::session::{
     run_attested_session, AttestedOracle, AttestedSample, DasSessionReport, SessionConfig,
@@ -77,28 +77,45 @@ pub(crate) struct ServingStore {
     pub(crate) withheld: HashSet<[u8; 32]>,
 }
 
-/// Lock helper robust against a poisoned guard (a panicking connection
+/// Lock helpers robust against a poisoned guard (a panicking connection
 /// thread must not take the whole serving store down with it).
-fn lock(store: &StdMutex<ServingStore>) -> MutexGuard<'_, ServingStore> {
-    store.lock().unwrap_or_else(|e| e.into_inner())
+///
+/// The store is an RwLock: SERVE_ROW / SERVE_COL hold only a read lock
+/// (row/column proofs over a grid are pure functions of the stored
+/// codeword), so concurrent light clients sample in parallel on one
+/// custodian; only PUT_GRID (a store insert) takes the write side.
+fn rlock(store: &RwLock<ServingStore>) -> std::sync::RwLockReadGuard<'_, ServingStore> {
+    store.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wlock(store: &RwLock<ServingStore>) -> std::sync::RwLockWriteGuard<'_, ServingStore> {
+    store.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Handle one fibre op. Returns the reply body; an **empty** body means
 /// "line not served" (missing, withheld, or unknown grid — never an
 /// error: failover is the client's business).
 pub(crate) fn serve_request(
-    store: &Arc<StdMutex<ServingStore>>,
+    store: &Arc<RwLock<ServingStore>>,
     op: u8,
     body: &[u8],
 ) -> Vec<u8> {
-    let mut s = lock(store);
     match op {
-        OP_PUT_GRID => match put_grid(&mut s, body) {
-            Ok(()) => vec![1u8],
-            Err(_) => vec![0u8],
-        },
-        OP_SERVE_ROW => serve_line(&s, body, true),
-        OP_SERVE_COL => serve_line(&s, body, false),
+        OP_PUT_GRID => {
+            let mut s = wlock(store);
+            match put_grid(&mut s, body) {
+                Ok(()) => vec![1u8],
+                Err(_) => vec![0u8],
+            }
+        }
+        OP_SERVE_ROW => {
+            let s = rlock(store);
+            serve_line(&s, body, true)
+        }
+        OP_SERVE_COL => {
+            let s = rlock(store);
+            serve_line(&s, body, false)
+        }
         _ => vec![], // unreachable from net.rs dispatch; fail closed
     }
 }
@@ -262,16 +279,61 @@ fn put_body(grid: &TensorGrid) -> Vec<u8> {
 /// from the data grid and accepts the grid only if the derived row root
 /// matches the claimed one, so all replicas end up serving lines that
 /// verify against the publisher's [`ZodaPublic`].
+///
+/// The PUT_GRID fan-out is parallel: every custodian is an independent
+/// TCP connection re-deriving the codeword on its own core, so the
+/// workers own disjoint mutable chunks of the custodian list and the
+/// wall time drops to the slowest single replica.
 pub fn publish(grid: &TensorGrid, committee: &mut NetCommittee) -> io::Result<()> {
     let body = put_body(grid);
-    for custodian in committee.custodians.iter_mut() {
-        let (_op, reply) = custodian.request(OP_PUT_GRID, &body)?;
-        if reply.as_slice() != [1u8] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "custodian rejected the grid (commitment mismatch)",
-            ));
+    let body_ref = &body;
+    let n = committee.custodians.len();
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no serving replicas to publish to",
+        ));
+    }
+    let threads = crate::parallel::effective_threads(0, n).max(1);
+    let per = (n + threads - 1) / threads;
+    let mut custodians = std::mem::take(&mut committee.custodians);
+    let results: Vec<Option<io::Error>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in custodians.as_mut_slice().chunks_mut(per) {
+            handles.push(scope.spawn(move || {
+                let mut err = None;
+                for custodian in chunk.iter_mut() {
+                    let outcome = custodian
+                        .request(OP_PUT_GRID, body_ref)
+                        .and_then(|(_op, reply)| {
+                            if reply.as_slice() == [1u8] {
+                                Ok(())
+                            } else {
+                                Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "custodian rejected the grid (commitment mismatch)",
+                                ))
+                            }
+                        });
+                    if let Err(e) = outcome {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                err
+            }));
         }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| {
+                Some(io::Error::new(io::ErrorKind::Other, "publish worker panicked"))
+            }))
+            .collect()
+    });
+    committee.custodians = custodians;
+    // Deterministic error preference: the first failure in replica order.
+    for e in results.into_iter().flatten() {
+        return Err(e);
     }
     Ok(())
 }
